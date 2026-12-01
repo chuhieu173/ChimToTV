@@ -2,6 +2,7 @@ name: Build & Release Android APK
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
   workflow_dispatch:
@@ -25,6 +26,10 @@ on:
       ANDROID_KEY_PASSWORD:
         required: true
 
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -33,20 +38,50 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || github.ref_name }}
+          ref: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || github.sha }}
+
+      - name: Check Release Needed
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v$VERSION"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release ${TAG} đã tồn tại — bỏ qua (tăng versionName để tự phát hành bản mới)."
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
 
       - name: Setup JDK 17
+        if: steps.check.outputs.run == 'true'
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Setup Gradle
+        if: steps.check.outputs.run == 'true'
         uses: gradle/actions/setup-gradle@v4
 
       - name: Setup Android Signing Keystore
+        if: steps.check.outputs.run == 'true'
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -67,27 +102,19 @@ jobs:
           EOF
 
       - name: Run Unit Tests
+        if: steps.check.outputs.run == 'true'
         run: ./gradlew --no-daemon :app:testFullDebugUnitTest :app:testLiteDebugUnitTest
 
       - name: Build Release APKs
+        if: steps.check.outputs.run == 'true'
         run: ./gradlew --no-daemon :app:assembleFullRelease :app:assembleLiteRelease
 
       - name: Prepare Release Assets & Notes
-        id: prep
+        if: steps.check.outputs.run == 'true'
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ steps.check.outputs.tag }}
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
-          VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TAG="v$VERSION"
-          fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
           mkdir -p dist
           cp app/build/outputs/apk/full/release/app-full-universal-release.apk "dist/ConBangTV-${VERSION}.apk"
           cp app/build/outputs/apk/full/release/app-full-armeabi-v7a-release.apk "dist/ConBangTV-${VERSION}-armeabi-v7a.apk"
@@ -108,10 +135,12 @@ jobs:
           fi
 
       - name: Publish GitHub Release
+        if: steps.check.outputs.run == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.prep.outputs.tag }}
-          VERSION: ${{ steps.prep.outputs.version }}
+          BUILD_SHA: ${{ steps.checkout.outputs.commit }}
+          TAG: ${{ steps.check.outputs.tag }}
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
           ASSETS=(
             "dist/ConBangTV-${VERSION}.apk"
@@ -121,9 +150,15 @@ jobs:
             "dist/ConBangTV-lite.apk"
             "dist/ConBangTV.apk"
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "Release ${TAG} đã tồn tại — không ghi đè."
+              exit 0
+            fi
+            gh release create "$TAG" "${ASSETS[@]}" --target "$BUILD_SHA" --title "Côn Bằng TV ${VERSION}" --notes-file dist/notes.md --latest
+          elif gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${ASSETS[@]}" --clobber
             gh release edit "$TAG" --title "Côn Bằng TV ${VERSION}" --notes-file dist/notes.md --latest
           else
-            gh release create "$TAG" "${ASSETS[@]}" --title "Côn Bằng TV ${VERSION}" --notes-file dist/notes.md --latest
+            gh release create "$TAG" "${ASSETS[@]}" --target "$BUILD_SHA" --title "Côn Bằng TV ${VERSION}" --notes-file dist/notes.md --latest
           fi
