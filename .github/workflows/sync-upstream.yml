@@ -1,8 +1,9 @@
 name: Sync Upstream & Release
 
 on:
-  schedule:
-    - cron: '0 */2 * * *'
+  # Tạm tắt lịch tự đồng bộ vì repo gốc conbangtv/ChimToTV đang trả 404 (chạy tay khi cần)
+  # schedule:
+  #   - cron: '0 */2 * * *'
   workflow_dispatch:
     inputs:
       force_tag:
