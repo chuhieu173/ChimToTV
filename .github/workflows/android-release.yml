@@ -93,6 +93,7 @@ jobs:
           cp app/build/outputs/apk/full/release/app-full-armeabi-v7a-release.apk "dist/ConBangTV-${VERSION}-armeabi-v7a.apk"
           cp app/build/outputs/apk/full/release/app-full-arm64-v8a-release.apk "dist/ConBangTV-${VERSION}-arm64-v8a.apk"
           cp app/build/outputs/apk/lite/release/app-lite-universal-release.apk "dist/ConBangTV-${VERSION}-lite.apk"
+          cp "dist/ConBangTV-${VERSION}-lite.apk" "dist/ConBangTV-lite.apk"
           cp "dist/ConBangTV-${VERSION}.apk" "dist/ConBangTV.apk"
 
           UPSTREAM_NOTES=$(curl -fsSL "https://api.github.com/repos/conbangtv/ChimToTV/releases/tags/${TAG}" \
@@ -117,6 +118,7 @@ jobs:
             "dist/ConBangTV-${VERSION}-armeabi-v7a.apk"
             "dist/ConBangTV-${VERSION}-arm64-v8a.apk"
             "dist/ConBangTV-${VERSION}-lite.apk"
+            "dist/ConBangTV-lite.apk"
             "dist/ConBangTV.apk"
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

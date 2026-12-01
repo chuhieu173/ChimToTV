@@ -29,7 +29,8 @@ fun Context.colorOf(id: Int): Int =
     if (Build.VERSION.SDK_INT >= 23) getColor(id) else @Suppress("DEPRECATION") resources.getColor(id)
 
 val mainHandler = Handler(Looper.getMainLooper())
-private val io = Executors.newFixedThreadPool(3)
+private val io = Executors.newFixedThreadPool(6)
+private val playIo = Executors.newFixedThreadPool(2)
 
 /** Chạy work ở luồng nền rồi trả kết quả về luồng chính (bỏ qua nếu màn hình đã đóng). */
 /** Như background nhưng luôn gọi done (việc nền không gắn với một màn hình, vd kiểm phim theo dõi). */
@@ -44,6 +45,14 @@ fun <T> Activity.background(work: () -> T, done: (Result<T>) -> Unit) {
     io.execute {
         val r = runCatching(work)
         mainHandler.post { if (!isFinishing && !isDestroyed) done(r) }
+    }
+}
+
+/** Tách việc mở phim khỏi hàng đợi tải trang chủ và phim liên quan. */
+fun <T> Activity.playBackground(work: () -> T, done: (Result<T>) -> Unit) {
+    playIo.execute {
+        val result = runCatching(work)
+        mainHandler.post { if (!isFinishing && !isDestroyed) done(result) }
     }
 }
 

@@ -8,6 +8,7 @@ import android.widget.ImageView
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -17,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object ImageLoader {
     private const val DISK_LIMIT = 80L * 1024 * 1024
-    private const val MAX_ORIGINAL_MISSES = 8
+    private const val MAX_ORIGINAL_MISSES = 3
 
     private val pool = Executors.newFixedThreadPool(4)
     private val mem = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 1024 / 8).toInt()) {
@@ -29,7 +30,7 @@ object ImageLoader {
     private var hiRes = false
 
     // Trang không giữ ảnh gốc (thử mãi không thấy) → thôi không thử nữa trong phiên này
-    private val originalMisses = AtomicInteger()
+    private val originalMisses = ConcurrentHashMap<String, AtomicInteger>()
 
     fun init(context: Context) {
         dir = File(context.cacheDir, "img").apply { mkdirs() }
@@ -69,19 +70,16 @@ object ImageLoader {
         return data
     }
 
-    /** "…/Ten-Phim-300x450.webp" → thử "…/Ten-Phim.jpg" rồi ".png" (ảnh gốc WordPress tải lên). */
+    /** Chỉ thử một đuôi ảnh gốc; nếu máy chủ liên tục trả lỗi thì dùng ảnh nhỏ. */
     private fun originalOf(url: String): ByteArray? {
-        if (originalMisses.get() >= MAX_ORIGINAL_MISSES) return null
         val m = thumbSuffix.find(url) ?: return null
-        val base = url.substring(0, m.range.first)
-        for (ext in listOf(".jpg", ".png")) {
-            fetch(base + ext)?.let {
-                originalMisses.set(0)
-                return it
-            }
-        }
-        originalMisses.incrementAndGet()
-        return null
+        val host = Site.hostOf(url) ?: return null
+        val misses = originalMisses.getOrPut(host) { AtomicInteger() }
+        if (misses.get() >= MAX_ORIGINAL_MISSES) return null
+        val ext = if (url.substringBefore('?').endsWith(".png", true)) ".png" else ".jpg"
+        val result = fetch(url.substring(0, m.range.first) + ext)
+        if (result != null) misses.set(0) else misses.incrementAndGet()
+        return result
     }
 
     /** null nếu không phải ảnh (vd trang 404) — không đọc phần thân để đỡ tốn mạng. */

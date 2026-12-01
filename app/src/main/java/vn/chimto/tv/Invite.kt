@@ -15,30 +15,18 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 
-/**
- * Cài app lên tivi khác bằng app Downloader (AFTVnews): người mới chỉ cần cài Downloader trên tivi rồi nhập CODE. APK_URL:
- * link cố định luôn tải bản TV mới nhất (mỗi release TV đính kèm tệp tên ConBangTV.apk, xem release.ps1). Mã do aftv.news cấp
- * trỏ vào link tên cũ …/ChimToTV.apk (tạo trước khi đổi tên tệp, 13/11/2026) — mọi release TV vẫn đính kèm cả tệp đó, link nào
- * cũng tải cùng một tệp. Đổi mã / link thì sửa đủ năm chỗ: ở đây, bản iPad (Invite.swift), bản Windows (Invite.cs),
- * release.ps1 và README (mục «Cài trên Android TV bằng Downloader»).
- */
+/** Đường tải bản Android của fork, không dùng mã Downloader cũ. */
 object Invite {
     const val TITLE = "Mời bạn bè cài app"
-    const val CODE = "9192365"
-    const val SHORT_URL = "aftv.news/$CODE"
-    const val APK_URL = "https://github.com/conbangtv/ChimToTV/releases/latest/download/ConBangTV.apk"
-
-    /** Trang hướng dẫn tiếng Việt (mục Downloader của README) — mã QR trên màn mở trang này. */
-    const val GUIDE_URL = "https://github.com/conbangtv/ChimToTV/blob/main/README.md#downloader"
-
-    /** Tin nhắn gửi cho người quen (nút «Gửi hướng dẫn…» trên điện thoại / máy tính bảng). */
+    const val GUIDE_URL = "https://github.com/chuhieu173/ChimToTV/releases/latest"
+    const val APK_URL = "$GUIDE_URL/download/ConBangTV-lite.apk"
+    const val FULL_APK_URL = "$GUIDE_URL/download/ConBangTV.apk"
     val MESSAGE = """
         Cài Côn Bằng TV trên tivi Android:
         1. Trên tivi mở CH Play, cài app Downloader (của AFTVnews).
-        2. Mở Downloader, nhập $CODE rồi bấm Go.
-        3. Tải xong chọn Install. Lần đầu tivi hỏi cho phép Downloader cài ứng dụng thì cho phép.
-        Cài xong app tự cập nhật các bản sau.
-        Hướng dẫn: $GUIDE_URL
+        2. Mở Downloader, nhập $APK_URL rồi bấm Go.
+        3. Tải xong chọn Install và làm theo hướng dẫn của TV.
+        Xem các bản Lite và Full: $GUIDE_URL
     """.trimIndent()
 
     /**
@@ -47,43 +35,39 @@ object Invite {
      * như điện thoại.
      */
     val QR: List<String> = listOf(
-        "1111111000100001100000110000101111111",
-        "1000001001110111100010100101101000001",
-        "1011101010111011001001000010001011101",
-        "1011101010100010010010101111001011101",
-        "1011101010110100111011010000101011101",
-        "1000001010011100010010000011001000001",
-        "1111111010101010101010101010101111111",
-        "0000000011010110011011001000100000000",
-        "1011111001100100100101001110001111100",
-        "1001000000110001011011010100001101010",
-        "0110101110101111110100101111011100011",
-        "0111010010000101000111100011110000001",
-        "0010011101011011000100101111011011111",
-        "1101010010110110100110110100000100000",
-        "1101001011001111101010101111011111011",
-        "0101110111101000100000011010001110011",
-        "0100011001000100001111101111011000110",
-        "0010100111011101100001010110101101110",
-        "1010101110110100000011100011100100011",
-        "0100010000000010101001001011111100001",
-        "1111101001010110000000101100011011100",
-        "0110110010101000110111110000110001000",
-        "1111011100010001010001001111110111011",
-        "1011110111111101111001110011111110010",
-        "1010011101101010100101011111011000110",
-        "1100100000000001001011110100101100100",
-        "1001001010100111110100100111011011111",
-        "1010100101111111001111010010101001001",
-        "1010001101000111011100011110111111111",
-        "0000000010001110101110010100100011000",
-        "1111111000111011001010100110101010101",
-        "1000001011010000000100010000100011000",
-        "1011101010001111001011111111111110101",
-        "1011101010011001110000010001011010101",
-        "1011101011110110010010101101100000111",
-        "1000001001001000100001100011111010001",
-        "1111111011011110010001111111011010011",
+        "111111101011001100000001001111111",
+        "100000100011100011111100001000001",
+        "101110100100110011100101101011101",
+        "101110101010101100111001101011101",
+        "101110101010101000000001001011101",
+        "100000101010000010010100001000001",
+        "111111101010101010101010101111111",
+        "000000001001001111101111000000000",
+        "100010111000110011011100011111001",
+        "101010000110011100100001010001110",
+        "101010101001100101101101011001010",
+        "011011011001001001010101011000010",
+        "000011111010111000111111101011010",
+        "010001010110100011100111000001000",
+        "011111100010011011000001111100010",
+        "010100000110011001001111111010000",
+        "001001101101100111011110101011110",
+        "101100010100000101100001010001110",
+        "011000100010100100101011000101010",
+        "101111011100001110011101101100000",
+        "101110110001010010000100101101010",
+        "110111000000110001100001010101110",
+        "001111110011110101001011010111010",
+        "000010011110110111100101111010001",
+        "111001101010010011011111111110001",
+        "000000001000110100101101100010110",
+        "111111101110001101001000101011010",
+        "100000100111010101101100100010011",
+        "101110101100010000101110111111011",
+        "101110100010101010000101101111000",
+        "101110100110011011100001101110100",
+        "100000100101010001101101110000000",
+        "111111101001111111001111101001101",
     )
 }
 
@@ -119,7 +103,7 @@ class QrView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = 
 }
 
 /**
- * Màn «Mời bạn bè cài app» (menu bên trái và Cài đặt → Liên hệ): mã Downloader thật to, ba bước cài, mã QR mở trang hướng
+ * Màn «Mời bạn bè cài app» (menu bên trái và Cài đặt → Liên hệ): link Downloader, ba bước cài, mã QR mở trang hướng
  * dẫn để khách chụp bằng điện thoại. Chỉ có nút «Đóng»; Back cũng đóng.
  */
 class InviteActivity : BaseActivity() {
@@ -132,9 +116,9 @@ class InviteActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_invite)
-        findViewById<TextView>(R.id.inviteCode).text = Invite.CODE.chunked(1).joinToString(" ")
+        findViewById<TextView>(R.id.inviteCode).text = Invite.APK_URL.removePrefix("https://")
         findViewById<TextView>(R.id.inviteLinks).text =
-            "Trên trình duyệt: ${Invite.SHORT_URL}\nLink tải trực tiếp: ${Invite.APK_URL.removePrefix("https://")}"
+            "Lite: ${Invite.APK_URL}\nFull: ${Invite.FULL_APK_URL}"
         findViewById<TextView>(R.id.btnInviteShare).apply {
             visibility = if (Screen.isTv(this@InviteActivity)) View.GONE else View.VISIBLE
             setOnClickListener { share() }
@@ -152,7 +136,7 @@ class InviteActivity : BaseActivity() {
         try {
             startActivity(Intent.createChooser(send, "Gửi hướng dẫn cài app"))
         } catch (e: ActivityNotFoundException) {
-            Toast.makeText(this, "Máy không có app nào để gửi — đọc mã ${Invite.CODE} cho bạn bè.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Máy không có app nào để gửi — quét mã QR để mở trang tải.", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -168,7 +152,7 @@ class InviteActivity : BaseActivity() {
         val pad = ((if (narrow) 16 else 48) * d).toInt()
         findViewById<View>(R.id.inviteRoot).setPadding(pad, ((if (narrow) 16 else 28) * d).toInt(), pad, ((if (narrow) 16 else 20) * d).toInt())
         findViewById<LinearLayout>(R.id.inviteContent).orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-        findViewById<TextView>(R.id.inviteCode).setTextSize(TypedValue.COMPLEX_UNIT_SP, if (narrow) 44f else 64f)
+        findViewById<TextView>(R.id.inviteCode).setTextSize(TypedValue.COMPLEX_UNIT_SP, if (narrow) 16f else 20f)
         // Màn hẹp: dòng link dài chiếm hết đáy màn — bỏ (tin nhắn «Gửi hướng dẫn…» đã có link); nút «Đóng» co lại cho nút
         // «Gửi hướng dẫn…» đủ chỗ hiện hết chữ
         findViewById<View>(R.id.inviteLinks).visibility = if (narrow) View.GONE else View.VISIBLE

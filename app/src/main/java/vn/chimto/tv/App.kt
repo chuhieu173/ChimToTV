@@ -12,6 +12,7 @@ class App : Application() {
         // tạo lại App trong từng tiến trình đó: chỉ khởi tạo app ở tiến trình chính (WebView không cho hai tiến trình dùng chung
         // thư mục dữ liệu — tiến trình con chạm vào WebView là văng).
         if (!isMainProcess()) return
+        System.setProperty("http.maxConnections", "12")
         Prefs.init(this)
         Prefs.applyNetDefaults()
         Privacy.init(this)

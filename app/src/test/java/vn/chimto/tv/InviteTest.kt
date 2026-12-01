@@ -13,26 +13,12 @@ import org.junit.Test
 /** Màn «Mời bạn bè cài app»: mã Downloader và mã QR vẽ sẵn (Invite.QR) phải đúng với link trong mã nguồn. */
 class InviteTest {
     @Test
-    fun codeAndLinks() {
-        assertTrue("mã Downloader là dãy số", Invite.CODE.matches(Regex("\\d{5,9}")))
-        assertEquals("aftv.news/${Invite.CODE}", Invite.SHORT_URL)
-        // Link cố định: release đang là Latest, tệp tên cố định (release.ps1 đính kèm ở mọi bản TV)
-        assertTrue(Invite.APK_URL.endsWith("/releases/latest/download/ConBangTV.apk"))
-        assertTrue(Invite.GUIDE_URL.startsWith("https://github.com/conbangtv/ChimToTV/"))
-    }
-
-    /** Ba bản (TV, iPad, Windows) gửi cùng một tin nhắn — sửa câu chữ thì sửa cả ba bản và cả ba test. */
-    @Test
-    fun messageIsTheSameOnEveryPlatform() {
-        assertEquals(
-            "Cài Côn Bằng TV trên tivi Android:\n" +
-                "1. Trên tivi mở CH Play, cài app Downloader (của AFTVnews).\n" +
-                "2. Mở Downloader, nhập 9192365 rồi bấm Go.\n" +
-                "3. Tải xong chọn Install. Lần đầu tivi hỏi cho phép Downloader cài ứng dụng thì cho phép.\n" +
-                "Cài xong app tự cập nhật các bản sau.\n" +
-                "Hướng dẫn: https://github.com/conbangtv/ChimToTV/blob/main/README.md#downloader",
-            Invite.MESSAGE,
-        )
+    fun forkDownloadLinks() {
+        val latest = "https://github.com/chuhieu173/ChimToTV/releases/latest"
+        assertEquals(latest, Invite.GUIDE_URL)
+        assertEquals("$latest/download/ConBangTV-lite.apk", Invite.APK_URL)
+        assertEquals("$latest/download/ConBangTV.apk", Invite.FULL_APK_URL)
+        assertTrue(Invite.MESSAGE.contains(Invite.APK_URL))
     }
 
     /** Dựng lại mã QR của GUIDE_URL bằng ZXing: phải giống hệt Invite.QR. Lệch (vừa đổi link) thì dán các hàng in ra dưới đây. */

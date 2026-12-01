@@ -15,6 +15,7 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -248,12 +249,29 @@ object Updater {
             .setTitle("Có bản mới ${rel.version} (đang dùng ${BuildConfig.VERSION_NAME})")
             .setMessage(summary(rel.notes).ifEmpty { "Bản cập nhật đã tải sẵn." })
             .setPositiveButton("Cài đặt ngay") { _, _ -> startInstall(activity, file) }
+            .setNeutralButton("Trình cài đặt TV") { _, _ -> startInstallViaView(activity, file) }
             .setNegativeButton("Để sau") { _, _ -> Prefs.snoozeUpdate(rel.version, System.currentTimeMillis() + SNOOZE) }
             .show()
             .getButton(AlertDialog.BUTTON_POSITIVE)?.requestFocus()
     }
 
-    private fun startInstall(activity: Activity, file: File) {
+    private fun startInstallViaView(activity: Activity, file: File) {
+        if (!ensureInstallPermission(activity)) return
+        try {
+            verify(activity, file)?.let { reason ->
+                Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
+                return
+            }
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+            activity.startActivity(Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (e: Exception) {
+            Toast.makeText(activity, "Không mở được trình cài đặt TV: ${e.friendly()}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun ensureInstallPermission(activity: Activity): Boolean {
         if (!canInstall(activity)) {
             Toast.makeText(activity, "Bật \"Cho phép cài ứng dụng\" cho Côn Bằng TV rồi quay lại app.", Toast.LENGTH_LONG).show()
             try {
@@ -263,13 +281,19 @@ object Updater {
             } catch (e: ActivityNotFoundException) {
                 Toast.makeText(activity, "Vào Cài đặt tivi → Ứng dụng → Quyền đặc biệt → Cài ứng dụng không rõ nguồn → bật Côn Bằng TV.", Toast.LENGTH_LONG).show()
             }
-            return
+            return false
         }
+        return true
+    }
+
+    private fun startInstall(activity: Activity, file: File) {
+        if (!ensureInstallPermission(activity)) return
         try {
             install(activity, file)
             Toast.makeText(activity, "Đang cài bản cập nhật…", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
-            Toast.makeText(activity, "Không cài được: ${e.friendly()}", Toast.LENGTH_LONG).show()
+            val hint = if (e is UnsupportedOperationException || e is ActivityNotFoundException) " Thử chọn «Trình cài đặt TV»." else ""
+            Toast.makeText(activity, "Không cài được: ${e.friendly()}$hint", Toast.LENGTH_LONG).show()
         }
     }
 

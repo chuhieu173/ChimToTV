@@ -326,7 +326,7 @@ class SettingsActivity : BaseActivity() {
 
         // Mở trang Telegram ngay trong app (TV thường không có Telegram / trình duyệt riêng)
         findViewById<TextView>(R.id.btnInvite).apply {
-            text = "${Invite.TITLE} — mã Downloader ${Invite.CODE}"
+            text = "${Invite.TITLE} — link tải APK mới nhất"
             setOnClickListener { InviteActivity.open(this@SettingsActivity) }
         }
         findViewById<View>(R.id.btnContact).setOnClickListener { startActivity(WebActivity.intent(this, CONTACT_URL)) }

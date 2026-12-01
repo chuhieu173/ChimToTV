@@ -10,7 +10,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
-import android.webkit.WebView
 import android.widget.FrameLayout
 import android.widget.TextView
 
@@ -25,16 +24,17 @@ import android.widget.TextView
  */
 @SuppressLint("StaticFieldLeak")
 object MiniPlayer {
-    private var web: WebView? = null
+    private var videoView: View? = null
+    private var host: java.lang.ref.WeakReference<Activity>? = null
     private var frame: FrameLayout? = null
     private var caption: TextView? = null
     private var text = ""
     private var onTap: ((Activity) -> Unit)? = null
 
-    val active get() = web != null
+    val active get() = videoView != null
 
-    fun start(w: WebView, title: String, tap: (Activity) -> Unit) {
-        web = w
+    fun start(w: View, title: String, tap: (Activity) -> Unit) {
+        videoView = w
         text = title
         onTap = tap
     }
@@ -47,7 +47,8 @@ object MiniPlayer {
 
     /** Đưa cửa sổ nhỏ vào màn a (màn vừa hiện lên trên cùng). */
     fun attach(a: Activity) {
-        val w = web ?: return
+        val w = videoView ?: return
+        host = java.lang.ref.WeakReference(a)
         val content = a.findViewById<FrameLayout>(android.R.id.content) ?: return
         if (frame?.parent === content) return
         removeFrame()
@@ -57,6 +58,8 @@ object MiniPlayer {
         content.addView(f)
         frame = f
     }
+
+    fun reattach() { host?.get()?.takeUnless { it.isFinishing || it.isDestroyed }?.let(::attach) }
 
     /** Điện thoại vừa xoay: đổi cỡ cửa sổ nhỏ theo hướng mới. */
     fun relayout(a: Activity) {
@@ -70,17 +73,17 @@ object MiniPlayer {
     }
 
     /** Trả WebView về cho trình phát (phóng to / đóng phim). */
-    fun release(w: WebView) {
-        if (web !== w) return
+    fun release(w: View) {
+        if (videoView !== w) return
         removeFrame()
         (w.parent as? ViewGroup)?.removeView(w)
-        web = null
+        videoView = null
         onTap = null
     }
 
     private fun removeFrame() {
         val f = frame ?: return
-        web?.let { f.removeView(it) }
+        videoView?.let { f.removeView(it) }
         (f.parent as? ViewGroup)?.removeView(f)
         frame = null
         caption = null

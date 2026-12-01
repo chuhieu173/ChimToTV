@@ -45,6 +45,21 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -67,11 +82,15 @@ import kotlin.math.roundToInt
  * nhỏ vào góc, màn trước đó của app (hoặc màn hình chính TV) hiện bên dưới. Chỉ có một trình phát (singleTask): chọn
  * phim khác lúc đang thu nhỏ thì phim đó mở ngay trong trình phát này (onNewIntent), phóng to lại toàn màn hình.
  */
+@OptIn(UnstableApi::class)
 class PlayerActivity : BaseActivity() {
     // Có thanh điều khiển cảm ứng riêng (có nút Thoát), khỏi nút "‹ Quay lại" chung
     override val touchBackLabel: String? = null
 
+    private data class PlayerAssets(val agent: String, val focus: String, val wrapper: String, val hls: String)
+
     companion object {
+        private var cachedAssets: PlayerAssets? = null
         fun intent(context: Context, film: FilmDetail, ep: Episode): Intent =
             Intent(context, PlayerActivity::class.java).putExtra("film", film.url).putExtra("ep", ep.url)
 
@@ -295,6 +314,33 @@ class PlayerActivity : BaseActivity() {
 
     // Đang phát link HLS bằng hls.html (không qua iframe)
     private var hlsUrl: String? = null
+    private lateinit var exoView: PlayerView
+    private var exo: ExoPlayer? = null
+    private var nativeMode = false
+    private var nativeVideo: Video? = null
+    private var nativeSrc: EpisodeSource? = null
+    private var nativeFallbackTried = false
+    private var webBlank = true
+    private var nextPrefetched = false
+
+    private fun activeVideoView(): View = if (nativeMode) exoView else web
+
+    private fun refreshVideoViews() {
+        web.visibility = if (nativeMode) View.GONE else View.VISIBLE
+        exoView.visibility = if (nativeMode) View.VISIBLE else View.GONE
+        if (mini) {
+            MiniPlayer.release(if (nativeMode) web else exoView)
+            restoreVideoViews()
+            MiniPlayer.start(activeVideoView(), osdTitle.text.toString()) { a -> expandPip(a) }
+            MiniPlayer.reattach()
+        }
+    }
+
+    private fun restoreVideoViews() {
+        for (v in listOf(web, exoView)) if (v.parent == null) {
+            webHost.addView(v, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+    }
 
     /** Phụ đề rời của tập đang phát (dexter.pw): danh sách, tệp đang hiện (-1 = tắt), độ lệch (giây, + = chữ muộn hơn). */
     private var subs: List<SubTrack> = emptyList()
@@ -347,7 +393,7 @@ class PlayerActivity : BaseActivity() {
 
     private val poll = object : Runnable {
         override fun run() {
-            web.evaluateJavascript("[window.__chimtoLoad||0,window.__chimtoState||null,window.__chimtoSubNote||null]") { onState(it) }
+            if (nativeMode) pollNative() else web.evaluateJavascript("[window.__chimtoLoad||0,window.__chimtoState||null,window.__chimtoSubNote||null]") { onState(it) }
             mainHandler.postDelayed(this, 1000)
         }
     }
@@ -367,6 +413,7 @@ class PlayerActivity : BaseActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_player)
         web = findViewById(R.id.web)
+        exoView = findViewById(R.id.exoView)
         webHost = web.parent as ViewGroup
         fullscreen = findViewById(R.id.fullscreen)
         loading = findViewById(R.id.loading)
@@ -405,10 +452,13 @@ class PlayerActivity : BaseActivity() {
         btnSubLate = findViewById(R.id.btnSubLate)
         btnQuality = findViewById(R.id.btnQuality)
 
-        agentJs = assets.open("player-agent.js").use { it.readBytes().toString(Charsets.UTF_8) }
-        focusJs = assets.open("page-focus.js").use { it.readBytes().toString(Charsets.UTF_8) }
-        wrapperHtml = assets.open("player.html").use { it.readBytes().toString(Charsets.UTF_8) }
-        hlsHtml = assets.open("hls.html").use { it.readBytes().toString(Charsets.UTF_8) }
+        fun readAsset(name: String) = assets.open(name).bufferedReader().use { it.readText() }
+        val scripts = cachedAssets ?: PlayerAssets(readAsset("player-agent.js"), readAsset("page-focus.js"),
+            readAsset("player.html"), readAsset("hls.html")).also { cachedAssets = it }
+        agentJs = scripts.agent
+        focusJs = scripts.focus
+        wrapperHtml = scripts.wrapper
+        hlsHtml = scripts.hls
         setupWebView()
         setupPanel()
         setupTouch()
@@ -432,8 +482,8 @@ class PlayerActivity : BaseActivity() {
             start(cached, epUrl)
         } else {
             showLoading("Đang tải thông tin phim…")
-            background({ Site.detail(film) }) { r ->
-                if (t != loadToken) return@background
+            playBackground({ Site.detail(film) }) { r ->
+                if (t != loadToken) return@playBackground
                 r.onSuccess { start(it, epUrl) }.onFailure { showError("Không tải được phim.\n${it.friendly()}") }
             }
         }
@@ -665,7 +715,7 @@ class PlayerActivity : BaseActivity() {
         val g = group
         // Trang tập + server dự phòng KKPhim / NguonC: dùng bản tải sẵn từ màn chi tiết nếu có; không thì tải nhanh
         // (không bắt chờ nguồn dự phòng khi người xem dùng server của trang — nguồn dự phòng về sau tự gắn vào menu ▼)
-        background({
+        playBackground({
             PlayPrefetch.takeSource(ep.url) ?: KkPhim.sourceFast(
                 d, g, ep,
                 waitForBackups = PlayPrefetch.shouldWaitForBackups(ep.url),
@@ -674,7 +724,7 @@ class PlayerActivity : BaseActivity() {
             }
         }) { r ->
             trace("trang tập")
-            if (t != token) return@background
+            if (t != token) return@playBackground
             r.onSuccess { src ->
                 source = src
                 buildServerButtons(src)
@@ -724,6 +774,7 @@ class PlayerActivity : BaseActivity() {
         session = PlaySession(AppProxy.statsHost(Site.hostOf(src.epUrl)), "page", loadStartedAt)
         showLoading("Đang mở trang tập phim…")
         startHint = startFor()
+        webBlank = false
         web.loadUrl(src.epUrl)
     }
 
@@ -745,33 +796,21 @@ class PlayerActivity : BaseActivity() {
         val t = ++token
         stopVideo()
         showLoading("Đang tải ${s?.label ?: "trình phát"}…")
-        background({ PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s) }) { r ->
+        playBackground({ PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s) }) { r ->
             trace("link trình phát")
-            if (t != token) return@background
+            if (t != token) return@playBackground
             r.onSuccess { v ->
                 val url = v.url
                 loadStartedAt = System.currentTimeMillis()
                 session = PlaySession(AppProxy.statsHost(Site.hostOf(src.epUrl)), s?.type ?: "embed", loadStartedAt)
                 val m3u8 = Uri.parse(url).path.orEmpty().endsWith(".m3u8")
                 if (v.file || v.hls || m3u8) {
-                    hlsUrl = url
-                    startHint = startFor()
-                    val listed = v.subs.isNotEmpty() || v.subsLater != null
-                    setSubs(v.subs)
-                    subDelay = if (listed) Prefs.subDelay(src.epUrl) else 0.0
-                    showSubButtons()
-                    val page = hlsHtml.replace("{{SRC}}", JSONObject.quote(url)).replace("{{START}}", startHint.toString())
-                        .replace("{{SUB}}", v.subtitle?.let { JSONObject.quote(it) } ?: "null")
-                        .replace("{{SUBS}}", if (listed) subsJson(subs) else "null")
-                        .replace("{{SUBI}}", subIdx.toString()).replace("{{SUBD}}", subDelay.toString())
-                        .replace("{{FILE}}", (v.file || !(v.hls || m3u8)).toString())
-                        .replace("{{HLSJS}}", if (v.hls) HLS_FULL_JS else HLS_JS).replace("{{CAP}}", v.hls.toString())
-                        .replace("{{AGENT}}", agentJs)
-                    web.loadDataWithBaseURL(src.epUrl, marked(page), "text/html", "utf-8", null)
-                    v.subsLater?.let { pollSubs(it, t) }
+                    if (v.subs.isEmpty() && v.subsLater == null && v.subtitle == null) playNative(src, v, m3u8)
+                    else loadHlsInWebView(src, v, t)
                 } else {
                     embedUrl = url
                     startHint = startFor()
+                    webBlank = false
                     web.loadDataWithBaseURL(src.epUrl, marked(wrapperHtml.replace("{{SRC}}", htmlAttr(url))), "text/html", "utf-8", null)
                 }
             }.onFailure {
@@ -781,8 +820,102 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
+    private fun loadHlsInWebView(src: EpisodeSource, v: Video, t: Int) {
+        val url = v.url
+        val m3u8 = Uri.parse(url).path.orEmpty().endsWith(".m3u8")
+        hlsUrl = url
+        startHint = startFor()
+        val listed = v.subs.isNotEmpty() || v.subsLater != null
+        setSubs(v.subs)
+        subDelay = if (listed) Prefs.subDelay(src.epUrl) else 0.0
+        showSubButtons()
+        val page = hlsHtml.replace("{{SRC}}", JSONObject.quote(url)).replace("{{START}}", startHint.toString())
+            .replace("{{SUB}}", v.subtitle?.let { JSONObject.quote(it) } ?: "null")
+            .replace("{{SUBS}}", if (listed) subsJson(subs) else "null")
+            .replace("{{SUBI}}", subIdx.toString()).replace("{{SUBD}}", subDelay.toString())
+            .replace("{{FILE}}", (v.file || !(v.hls || m3u8)).toString())
+            .replace("{{HLSJS}}", if (v.hls) HLS_FULL_JS else HLS_JS).replace("{{CAP}}", v.hls.toString())
+            .replace("{{AGENT}}", agentJs)
+        webBlank = false
+        web.loadDataWithBaseURL(src.epUrl, marked(page), "text/html", "utf-8", null)
+        v.subsLater?.let { pollSubs(it, t) }
+    }
+
+    private fun ensureExo(): ExoPlayer = exo ?: ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
+        .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 60_000, 1_000, 2_000).build())
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+        .build().also { p ->
+            exo = p
+            exoView.player = p
+            p.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (nativeMode && (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED)) pollNative()
+                }
+
+                override fun onRenderedFirstFrame() {
+                    if (nativeMode) pollNative()
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (!nativeMode) return
+                    val src = nativeSrc
+                    val video = nativeVideo
+                    val incompatible = error.errorCode in 3000..5999 &&
+                        generateSequence<Throwable>(error) { it.cause }.none { it is HttpDataSource.InvalidResponseCodeException }
+                    if (!started && !nativeFallbackTried && incompatible && src != null && video != null) {
+                        nativeFallbackTried = true
+                        nativeMode = false
+                        p.stop()
+                        p.clearMediaItems()
+                        refreshVideoViews()
+                        loadHlsInWebView(src, video, token)
+                    } else pollNative(error.errorCodeName)
+                }
+            })
+        }
+
+    private fun playNative(src: EpisodeSource, v: Video, m3u8: Boolean) {
+        val p = ensureExo()
+        nativeMode = true
+        nativeSrc = src
+        nativeVideo = v
+        hlsUrl = v.url
+        startHint = startFor()
+        refreshVideoViews()
+        cmd("fit", if (Prefs.videoFill) 1 else 0)
+        p.setPlaybackSpeed(rate.toFloat())
+        applyNativeQuality(p, Prefs.videoQuality)
+        val headers = if (v.file) emptyMap() else mapOf("Referer" to src.epUrl)
+        val item = MediaItem.Builder().setUri(v.url).apply {
+            if (v.hls || m3u8) setMimeType(MimeTypes.APPLICATION_M3U8)
+        }.build()
+        val factory = DefaultMediaSourceFactory(FilmDataSource.Factory(headers))
+        p.setMediaSource(factory.createMediaSource(item), if (startHint > 0) startHint * 1000L else C.TIME_UNSET)
+        p.playWhenReady = !stopped || mini || inPip
+        p.prepare()
+    }
+
+    private fun pollNative(err: String = "") {
+        val p = exo ?: return
+        val counters = p.videoDecoderCounters
+        val ended = p.playbackState == Player.STATE_ENDED
+        handlePlayState(PlayState(p.currentPosition / 1000.0, p.duration.coerceAtLeast(0) / 1000.0,
+            !p.playWhenReady || p.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE,
+            ended, p.playbackState == Player.STATE_BUFFERING,
+            ended || p.playbackState == Player.STATE_READY,
+            counters?.droppedBufferCount ?: 0, counters?.renderedOutputBufferCount ?: 0,
+            p.videoSize.width, p.videoSize.height), err)
+    }
+
     private fun stopVideo() {
         savePosition()
+        nextPrefetched = false
+        nativeMode = false
+        nativeVideo = null
+        nativeSrc = null
+        nativeFallbackTried = false
+        exo?.let { it.stop(); it.clearMediaItems() }
+        refreshVideoViews()
         session?.save(System.currentTimeMillis())
         session = null
         suggested = false
@@ -807,7 +940,10 @@ class PlayerActivity : BaseActivity() {
         seekTarget = null
         mainHandler.removeCallbacks(flushSeek)
         pageLoad++
-        web.loadUrl("about:blank")
+        if (!webBlank) {
+            webBlank = true
+            web.loadUrl("about:blank")
+        }
     }
 
     /** Đánh dấu lần nạp trang + chất lượng muốn xem (hls.html đọc window.__chimtoWantH lúc có danh sách bản). */
@@ -1053,7 +1189,27 @@ class PlayerActivity : BaseActivity() {
     }
 
     /** Luồng có nhiều bản (vd dexter.pw có 4K): hỏi hls.html danh sách bản để hiện nút. */
+    private fun nativeHeight(w: Int, h: Int) = if (w >= 3200) 2160 else h
+
+    private fun applyNativeQuality(p: ExoPlayer, want: Int) {
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().apply {
+            if (want > 0) setMaxVideoSize(Int.MAX_VALUE, want) else setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+        }.build()
+    }
+
     private fun syncQuality() {
+        if (nativeMode) {
+            val p = exo ?: return
+            val heights = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }.flatMap { g ->
+                (0 until g.length).filter { g.isTrackSupported(it) }.map {
+                    val f = g.getTrackFormat(it)
+                    nativeHeight(f.width, f.height)
+                }
+            }.filter { it > 0 }.distinct().sortedDescending()
+            val data = JSONObject().put("levels", JSONArray(heights)).put("now", nativeHeight(p.videoSize.width, p.videoSize.height))
+            showQuality(JSONObject.quote(data.toString()))
+            return
+        }
         if (hlsUrl == null) {
             btnQuality.visibility = View.GONE
             return
@@ -1069,7 +1225,10 @@ class PlayerActivity : BaseActivity() {
         val i = options.indexOf(cur).takeIf { it >= 0 } ?: options.indexOfFirst { it in 1..cur }.takeIf { it >= 0 } ?: 0
         val next = options[(i + 1) % options.size]
         Prefs.videoQuality = next
-        web.evaluateJavascript("window.__chimtoQuality?__chimtoQuality($next):null") { showQuality(it) }
+        if (nativeMode) {
+            exo?.let { applyNativeQuality(it, next) }
+            syncQuality()
+        } else web.evaluateJavascript("window.__chimtoQuality?__chimtoQuality($next):null") { showQuality(it) }
         showHud("Chất lượng: " + if (next == 0) "Tự động (vừa màn hình)" else qualityName(next), ms = 1500)
     }
 
@@ -1130,6 +1289,7 @@ class PlayerActivity : BaseActivity() {
     // ---- Trạng thái phát ----
 
     private fun onState(raw: String?) {
+        if (nativeMode) return
         // [lần nạp trang, trạng thái, lời nhắn phụ đề]: trạng thái của trang tập cũ (còn trả lời ngay sau khi chuyển tập) thì bỏ
         val arr = try {
             JSONArray(raw).takeIf { it.optInt(0) == pageLoad }
@@ -1166,6 +1326,10 @@ class PlayerActivity : BaseActivity() {
             o.optBoolean("ended"), o.optBoolean("waiting"), o.optBoolean("ready"),
             o.optInt("df"), o.optInt("tf"), o.optInt("vw"), o.optInt("vh"),
         )
+        handlePlayState(s, o.optString("err"))
+    }
+
+    private fun handlePlayState(s: PlayState, err: String) {
         val wasPaused = state?.paused
         if (s.ready && state?.ready != true && !started) trace("trình phát sẵn sàng t=${s.t.toInt()}")
         state = s
@@ -1173,7 +1337,6 @@ class PlayerActivity : BaseActivity() {
         if (inPip && (s.paused != pipShownPaused || s.videoWidth != pipShownWidth)) updatePipParams()
         if (mini && s.paused != wasPaused) miniCaption()
         val now = System.currentTimeMillis()
-        val err = o.optString("err")
         if (err.isNotEmpty() && !errShown) {
             errShown = true
             session?.fail()
@@ -1230,6 +1393,15 @@ class PlayerActivity : BaseActivity() {
         if (started && now - lastSave > 5000) {
             lastSave = now
             savePosition()
+        }
+        if (started && !s.paused && !s.waiting && !nextPrefetched && s.d > 60 &&
+            (s.t >= s.d - 90 || s.t >= s.d * 0.8)) {
+            nextPrefetched = true
+            detail?.let { d ->
+                val next = episodes.getOrNull(index + 1)
+                if (next != null) PlayPrefetch.prefetch(d, group, next)
+                else nextSeason()?.let { g -> PlayPrefetch.prefetch(d, g, g.episodes.first()) }
+            }
         }
         if (s.ended && !endedHandled) {
             endedHandled = true
@@ -1383,6 +1555,18 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun cmd(name: String, arg: Number? = null) {
+        if (nativeMode) {
+            val p = exo ?: return
+            when (name) {
+                "toggle" -> p.playWhenReady = !p.playWhenReady
+                "play" -> p.play()
+                "pause" -> p.pause()
+                "seekTo" -> arg?.let { p.seekTo((it.toDouble() * 1000).toLong().coerceAtLeast(0L)) }
+                "rate" -> arg?.let { p.setPlaybackSpeed(it.toFloat()) }
+                "fit" -> exoView.resizeMode = if (arg?.toInt() == 1) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+            }
+            return
+        }
         web.evaluateJavascript("window.chimtoCmd&&chimtoCmd('$name',${arg ?: "null"})", null)
     }
 
@@ -1952,7 +2136,7 @@ class PlayerActivity : BaseActivity() {
         dismissSuggestion()
         mini = true
         notice.muted = true
-        MiniPlayer.start(web, osdTitle.text.toString()) { a -> expandPip(a) }
+        MiniPlayer.start(activeVideoView(), osdTitle.text.toString()) { a -> expandPip(a) }
         miniCaption()
         moveTaskToBack(true)
         pipListeners.toList().forEach { it() }
@@ -1964,9 +2148,8 @@ class PlayerActivity : BaseActivity() {
         mini = false
         notice.muted = inPip
         MiniPlayer.release(web)
-        if (web.parent == null) {
-            webHost.addView(web, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        }
+        MiniPlayer.release(exoView)
+        restoreVideoViews()
         pipListeners.toList().forEach { it() }
     }
 
@@ -2149,7 +2332,12 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(pipClosedCheck)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)
         if (currentRef?.get() === this) currentRef = null
-        MiniPlayer.release(web) // đang nổi ở màn khác: gỡ ra trước khi huỷ WebView
+        MiniPlayer.release(web)
+        MiniPlayer.release(exoView)
+        nativeMode = false
+        exoView.player = null
+        exo?.release()
+        exo = null
         mini = false
         inPip = false
         token++

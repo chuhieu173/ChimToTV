@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Mời bạn bè cài app (InviteActivity): mã Downloader thật to, ba bước cài, mã QR mở trang hướng dẫn. InviteActivity.arrange
+<!-- Mời bạn bè cài app (InviteActivity): link tải APK, ba bước cài, mã QR mở trang hướng dẫn. InviteActivity.arrange
      đổi lề, cỡ chữ và hướng xếp cho điện thoại cầm dọc. Trên TV mọi thứ vừa một màn, chỉ nút «Đóng» nhận phím. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/inviteRoot"
@@ -24,7 +24,7 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
-        android:text="Tivi / box Android nào cũng cài được bằng app Downloader — không cần USB hay máy tính."
+        android:text="Tải APK từ repo fork bằng Downloader trên Android TV hoặc TV box."
         android:textColor="@color/text_dim"
         android:textSize="15sp" />
 
@@ -61,7 +61,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
-                    android:text="2.  Mở Downloader, nhập mã này rồi bấm Go:"
+                    android:text="2.  Mở Downloader, nhập đường dẫn tải bản Lite rồi bấm Go:"
                     android:textColor="@color/text"
                     android:textSize="19sp" />
 
@@ -72,7 +72,7 @@
                     android:layout_marginStart="28dp"
                     android:includeFontPadding="false"
                     android:textColor="@color/focus"
-                    android:textSize="64sp"
+                    android:textSize="20sp"
                     android:textStyle="bold" />
 
                 <TextView
@@ -109,7 +109,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:gravity="center"
-                    android:text="Chụp mã QR bằng điện thoại để mở hướng dẫn này và gửi cho bạn bè"
+                    android:text="Chụp mã QR bằng điện thoại để mở trang tải APK (Lite và Full)"
                     android:textColor="@color/text_dim"
                     android:textSize="14sp" />
             </LinearLayout>
