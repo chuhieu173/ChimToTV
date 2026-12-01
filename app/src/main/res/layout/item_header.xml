@@ -3,8 +3,9 @@
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:paddingStart="6dp"
-    android:paddingTop="14dp"
-    android:paddingBottom="6dp"
-    android:textColor="@color/focus"
-    android:textSize="19sp"
+    android:paddingTop="18dp"
+    android:paddingEnd="6dp"
+    android:paddingBottom="8dp"
+    android:textColor="@color/editorial_gold"
+    android:textSize="18sp"
     android:textStyle="bold" />

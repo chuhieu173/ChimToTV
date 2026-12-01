@@ -2,12 +2,12 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:layout_margin="6dp"
+    android:layout_margin="5dp"
     android:background="@drawable/bg_card"
     android:clickable="true"
     android:focusable="true"
     android:orientation="vertical"
-    android:padding="5dp">
+    android:padding="2dp">
 
     <FrameLayout
         android:layout_width="match_parent"
@@ -17,72 +17,83 @@
             android:id="@+id/poster"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:adjustViewBounds="true"
             android:scaleType="centerCrop" />
 
-        <!-- Đáy ảnh bìa: nhãn tập bên trái, điểm IMDb bên phải; không đủ chỗ chung một hàng thì nhãn IMDb lên hàng trên
-             (BadgeRow) — hai nhãn không đè lên nhau trên thẻ hẹp -->
-        <vn.chimto.tv.BadgeRow
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom"
-            android:layout_margin="5dp">
-
-            <TextView
-                android:id="@+id/badge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_badge"
-                android:ellipsize="end"
-                android:paddingStart="6dp"
-                android:paddingTop="2dp"
-                android:paddingEnd="6dp"
-                android:paddingBottom="2dp"
-                android:singleLine="true"
-                android:textColor="#FFFFFF"
-                android:textSize="12sp" />
-
-            <!-- Điểm IMDb (dữ liệu KKPhim) -->
-            <TextView
-                android:id="@+id/imdb"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_imdb"
-                android:paddingStart="5dp"
-                android:paddingTop="1dp"
-                android:paddingEnd="5dp"
-                android:paddingBottom="1dp"
-                android:singleLine="true"
-                android:textColor="#000000"
-                android:textSize="11sp"
-                android:textStyle="bold"
-                android:visibility="gone" />
-        </vn.chimto.tv.BadgeRow>
-
-        <!-- Trang chủ tổng hợp: số nguồn có phim ("3 nguồn") / tên nguồn / "bản lưu" -->
         <TextView
             android:id="@+id/chip"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_gravity="top|end"
-            android:layout_margin="5dp"
+            android:layout_gravity="top|start"
+            android:layout_margin="6dp"
             android:background="@drawable/bg_chip"
-            android:paddingStart="7dp"
-            android:paddingTop="1dp"
-            android:paddingEnd="7dp"
-            android:paddingBottom="1dp"
+            android:ellipsize="end"
+            android:maxWidth="108dp"
+            android:paddingStart="6dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="2dp"
             android:singleLine="true"
-            android:textColor="#E9EDF2"
-            android:textSize="11sp"
+            android:textColor="@color/text"
+            android:textSize="10sp"
+            android:textStyle="bold"
             android:visibility="gone" />
 
-        <!-- Ô «Xem thêm» cuối hàng -->
+        <TextView
+            android:id="@+id/badge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|end"
+            android:layout_margin="6dp"
+            android:background="@drawable/bg_badge"
+            android:paddingStart="6dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="6dp"
+            android:paddingBottom="2dp"
+            android:singleLine="true"
+            android:textColor="@color/text"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/imdb"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|start"
+            android:layout_marginStart="6dp"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_imdb"
+            android:paddingStart="5dp"
+            android:paddingTop="1dp"
+            android:paddingEnd="5dp"
+            android:paddingBottom="1dp"
+            android:singleLine="true"
+            android:textColor="@color/on_focus"
+            android:textSize="10sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <ProgressBar
+            android:id="@+id/watchBar"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="3dp"
+            android:layout_gravity="bottom"
+            android:max="100"
+            android:progressDrawable="@drawable/bg_poster_progress"
+            android:visibility="gone" />
+
         <TextView
             android:id="@+id/more"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
+            android:background="#B3141416"
             android:gravity="center"
-            android:textColor="@color/text"
-            android:textSize="17sp"
+            android:lineSpacingExtra="4dp"
+            android:padding="12dp"
+            android:textColor="@color/editorial_gold"
+            android:textSize="15sp"
             android:textStyle="bold"
             android:visibility="gone" />
     </FrameLayout>
@@ -91,11 +102,14 @@
         android:id="@+id/name"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="5dp"
         android:ellipsize="end"
-        android:lines="2"
-        android:paddingStart="2dp"
-        android:paddingEnd="2dp"
+        android:maxLines="2"
+        android:minLines="2"
+        android:paddingStart="7dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="7dp"
+        android:paddingBottom="7dp"
         android:textColor="@color/text"
-        android:textSize="14sp" />
+        android:textSize="13sp"
+        android:textStyle="bold" />
 </LinearLayout>

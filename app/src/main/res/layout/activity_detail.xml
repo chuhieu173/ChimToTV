@@ -8,7 +8,7 @@
         android:id="@+id/backdrop"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:alpha="0.35"
+        android:alpha="0.42"
         android:scaleType="centerCrop" />
 
     <View
@@ -59,16 +59,17 @@
                     android:ellipsize="end"
                     android:maxLines="2"
                     android:textColor="@color/text"
-                    android:textSize="27sp"
+                    android:textSize="26sp"
                     android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/other"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
                     android:singleLine="true"
                     android:textColor="@color/text_dim"
-                    android:textSize="15sp" />
+                    android:textSize="14sp" />
 
                 <TextView
                     android:id="@+id/info"
@@ -76,18 +77,35 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
                     android:singleLine="true"
-                    android:textColor="@color/brand"
-                    android:textSize="14sp" />
+                    android:textColor="@color/editorial_gold"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
 
                 <TextView
                     android:id="@+id/desc"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
+                    android:clickable="true"
                     android:ellipsize="end"
+                    android:focusable="false"
                     android:maxLines="3"
                     android:textColor="@color/text_dim"
                     android:textSize="14sp" />
+
+                <TextView
+                    android:id="@+id/descMore"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="false"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="2dp"
+                    android:text="Xem thêm"
+                    android:textColor="@color/editorial_gold"
+                    android:textSize="13sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
 
                 <!-- Cuộn ngang khi nhiều nút không vừa màn hình; điện thoại cầm dọc: chuyển xuống dưới poster, rộng cả màn -->
                 <HorizontalScrollView
@@ -97,75 +115,77 @@
                     android:layout_marginTop="14dp"
                     android:clipChildren="false"
                     android:clipToPadding="false"
+                    android:fadingEdgeLength="28dp"
                     android:paddingTop="4dp"
                     android:paddingBottom="4dp"
+                    android:requiresFadingEdge="horizontal"
                     android:scrollbars="none">
 
-                <LinearLayout
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
-                    android:orientation="horizontal">
+                    <LinearLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clipChildren="false"
+                        android:clipToPadding="false"
+                        android:orientation="horizontal">
 
-                    <TextView
-                        android:id="@+id/btnPlay"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnPlay"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnPlay"
+                            style="@style/TvCtaButton"
+                            android:nextFocusUp="@id/btnPlay"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnLatest"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnLatest"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnLatest"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnLatest"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnFirst"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnFirst"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnFirst"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnFirst"
+                            android:visibility="gone" />
 
-                    <!-- Trang chủ tổng hợp: phim có ở nhiều nguồn → đổi nguồn (đứng gần nút xem cho dễ thấy) -->
-                    <TextView
-                        android:id="@+id/btnSource"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnSource"
-                        android:visibility="gone" />
+                        <!-- Trang chủ tổng hợp: phim có ở nhiều nguồn → đổi nguồn (đứng gần nút xem cho dễ thấy) -->
+                        <TextView
+                            android:id="@+id/btnSource"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnSource"
+                            android:visibility="gone" />
 
-                    <!-- Phim bộ: nhảy xuống các hàng «Phim liên quan» ở cuối danh sách tập -->
-                    <TextView
-                        android:id="@+id/btnRelated"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnRelated"
-                        android:text="Liên quan ▼"
-                        android:visibility="gone" />
+                        <!-- Phim bộ: nhảy xuống các hàng «Phim liên quan» ở cuối danh sách tập -->
+                        <TextView
+                            android:id="@+id/btnRelated"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnRelated"
+                            android:text="Liên quan ▼"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnOrder"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnOrder"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnOrder"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnOrder"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnFollow"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnFollow"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnFollow"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnFollow"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnJump"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnJump"
-                        android:text="Đến tập…"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnJump"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnJump"
+                            android:text="Đến tập…"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnWeb"
-                        style="@style/TvButton"
-                        android:nextFocusUp="@id/btnWeb"
-                        android:text="Mở Web" />
-                </LinearLayout>
+                        <TextView
+                            android:id="@+id/btnWeb"
+                            style="@style/TvButton"
+                            android:nextFocusUp="@id/btnWeb"
+                            android:text="Mở Web" />
+                    </LinearLayout>
                 </HorizontalScrollView>
             </LinearLayout>
         </LinearLayout>
@@ -183,8 +203,8 @@
                 android:id="@+id/epLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="18dp"
-                android:textColor="@color/focus"
+                android:layout_marginEnd="16dp"
+                android:textColor="@color/editorial_gold"
                 android:textSize="17sp"
                 android:textStyle="bold" />
 
@@ -207,6 +227,28 @@
                     android:orientation="horizontal" />
             </HorizontalScrollView>
         </LinearLayout>
+
+        <!-- Dải chip chia nhóm 50 tập (Phim4k style) -->
+        <HorizontalScrollView
+            android:id="@+id/rangeScroll"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:clipChildren="false"
+            android:clipToPadding="false"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/rangeRow"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:clipChildren="false"
+                android:clipToPadding="false"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
 
         <FrameLayout
             android:layout_width="match_parent"

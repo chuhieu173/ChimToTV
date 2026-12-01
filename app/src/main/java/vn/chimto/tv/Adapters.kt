@@ -201,6 +201,7 @@ class FilmGridAdapter(
         val chip: TextView = view.findViewById(R.id.chip)
         val more: TextView = view.findViewById(R.id.more)
         val imdb: TextView = view.findViewById(R.id.imdb)
+        val watchBar: ProgressBar = view.findViewById(R.id.watchBar)
     }
 
     class ChipHolder(val text: TextView) : RecyclerView.ViewHolder(text)
@@ -230,9 +231,26 @@ class FilmGridAdapter(
     val items: List<GridRow> get() = rows
 
     /** focusFirst: đưa tiêu điểm vào poster đầu tiên khi nó hiện ra. */
+    private var watchProgress: Map<String, Int> = emptyMap()
+
+    private fun refreshWatchProgress() {
+        watchProgress = runCatching {
+            Prefs.history.associate { item ->
+                val sec = Prefs.position(item.epUrl)
+                val pct = when {
+                    Prefs.finished(item.epUrl) -> 100
+                    sec > 0 -> ((sec / 2400f) * 100).toInt().coerceIn(15, 92)
+                    else -> 30
+                }
+                item.filmUrl to pct
+            }
+        }.getOrDefault(emptyMap())
+    }
+
     fun submit(list: List<GridRow>, focusFirst: Boolean) {
         rows.clear()
         rows.addAll(list)
+        refreshWatchProgress()
         focusPosition = if (focusFirst) rows.indexOfFirst(::isFocusRow) else -1
         notifyDataSetChanged()
     }
@@ -260,6 +278,7 @@ class FilmGridAdapter(
     fun replaceHead(count: Int, list: List<GridRow>) {
         rows.subList(0, count).clear()
         rows.addAll(0, list)
+        refreshWatchProgress()
         val common = minOf(count, list.size)
         if (common > 0) notifyItemRangeChanged(0, common)
         if (list.size > count) notifyItemRangeInserted(count, list.size - count)
@@ -351,7 +370,7 @@ class FilmGridAdapter(
                     text = "Xem thêm ›"
                     textSize = 15f
                     setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(ctx.colorOf(R.color.brand))
+                    setTextColor(ctx.colorOf(R.color.text_dim))
                     setPadding(ctx.dp(12), ctx.dp(14), ctx.dp(6), ctx.dp(6))
                     isFocusable = false
                     isClickable = true
@@ -454,7 +473,7 @@ class FilmGridAdapter(
             h.prog.setTextColor(
                 when (ms) {
                     IptvParse.Match.LIVE -> 0xFFFF6166.toInt()
-                    IptvParse.Match.SOON -> ctx.colorOf(R.color.focus)
+                    IptvParse.Match.SOON -> ctx.colorOf(R.color.editorial_gold)
                     IptvParse.Match.OVER -> ctx.colorOf(R.color.text_dim)
                     else -> ctx.colorOf(R.color.text)
                 },
@@ -546,6 +565,7 @@ class FilmGridAdapter(
                 h.badge.visibility = View.GONE
                 h.chip.visibility = View.GONE
                 h.imdb.visibility = View.GONE
+                h.watchBar.visibility = View.GONE
                 h.more.visibility = View.VISIBLE
                 h.more.text = if (row.count > 0) "Xem thêm ›\n${row.count} phim" else "Xem thêm ›"
                 ImageLoader.load(h.poster, null)
@@ -563,6 +583,13 @@ class FilmGridAdapter(
                 h.chip.visibility = if (row.chip.isNullOrEmpty()) View.GONE else View.VISIBLE
                 h.imdb.text = f.imdb?.label
                 h.imdb.visibility = if (f.imdb == null) View.GONE else View.VISIBLE
+                val prog = watchProgress[f.url] ?: 0
+                if (prog > 0) {
+                    h.watchBar.visibility = View.VISIBLE
+                    h.watchBar.progress = prog
+                } else {
+                    h.watchBar.visibility = View.GONE
+                }
                 h.more.visibility = View.GONE
                 ImageLoader.load(h.poster, f.poster)
                 h.itemView.setOnClickListener { onClick(row) }

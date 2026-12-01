@@ -1,14 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#0E1014</color>
-    <color name="surface">#171A21</color>
-    <color name="surface2">#232833</color>
-    <color name="text">#F2F4F8</color>
-    <color name="text_dim">#9AA3B2</color>
+    <color name="bg">#0D0D0D</color>
+    <color name="surface">#181818</color>
+    <color name="surface2">#242424</color>
+    <color name="surface_elevated">#1A1A1A</color>
+    <color name="dock_bg">#F2161618</color>
+    <color name="stroke_subtle">#2E2E2E</color>
+    <color name="stroke_dock">#38383A</color>
+    <color name="text">#FFFFFF</color>
+    <color name="text_dim">#9E9E9E</color>
+    <color name="text_muted">#707070</color>
     <!-- Màu viền / nền khi một mục đang được chọn bằng remote -->
-    <color name="focus">#FFB020</color>
-    <color name="on_focus">#14110A</color>
-    <color name="brand">#2BAF85</color>
-    <color name="watched">#3A6B5C</color>
-    <color name="scrim">#CC000000</color>
+    <color name="focus">#FFFFFF</color>
+    <color name="on_focus">#0D0D0D</color>
+    <color name="brand">#EA202E</color>
+    <color name="brand_dark">#3F161B</color>
+    <color name="brand_dim">#2E1012</color>
+    <color name="editorial_gold">#E7B84A</color>
+    <color name="editorial_stroke">#5B4A24</color>
+    <color name="imdb_gold">#F5C518</color>
+    <color name="badge_hd">#186BAD</color>
+    <color name="watched">#2A2A2A</color>
+    <color name="scrim">#CC0D0D0D</color>
 </resources>

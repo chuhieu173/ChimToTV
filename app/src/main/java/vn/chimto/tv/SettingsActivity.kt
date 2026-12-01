@@ -351,8 +351,7 @@ class SettingsActivity : BaseActivity() {
         val body = findViewById<LinearLayout>(R.id.settingsBody)
         (body.getChildAt(0) as? TextView)?.text = "Người xem"
         findViewById<View>(R.id.btnSync).visibility = View.GONE
-        // Mục Người xem: nhãn, hàng người xem (trong HorizontalScrollView), hàng nút, dòng giải thích — ẩn từ sau dòng đó
-        val end = body.indexOfChild(profileRow.parent as View) + 2
+        val end = body.indexOfChild(findViewById(R.id.cardProfiles))
         for (i in end + 1 until body.childCount) body.getChildAt(i).visibility = View.GONE
     }
 

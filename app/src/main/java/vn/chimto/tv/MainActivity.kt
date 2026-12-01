@@ -56,6 +56,12 @@ class MainActivity : BaseActivity() {
     private lateinit var scrim: View
     private lateinit var menuBtn: View
     private lateinit var siteTag: TextView
+    private lateinit var bottomDock: View
+    private lateinit var dockHome: View
+    private lateinit var dockSearch: View
+    private lateinit var dockHistory: View
+    private lateinit var dockSettings: View
+    private var dockHidden = false
 
     /** Ngăn kéo menu đang mở (điện thoại cầm dọc). */
     private var drawerOpen = false
@@ -142,6 +148,27 @@ class MainActivity : BaseActivity() {
         homeNote = findViewById(R.id.homeNote)
         menuBtn.setOnClickListener { openDrawer() }
         scrim.setOnClickListener { closeDrawer() }
+        bottomDock = findViewById(R.id.bottomDock)
+        dockHome = findViewById(R.id.dockHome)
+        dockSearch = findViewById(R.id.dockSearch)
+        dockHistory = findViewById(R.id.dockHistory)
+        dockSettings = findViewById(R.id.dockSettings)
+        dockHome.setOnClickListener { openDockKind(Kind.HOME) }
+        dockSearch.setOnClickListener { openDockKind(Kind.SEARCH) }
+        dockHistory.setOnClickListener { openDockKind(Kind.HISTORY) }
+        dockSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+        grid.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                if (!Screen.narrow(this@MainActivity) || drawerOpen) return
+                if (dy > 10 && !dockHidden) {
+                    dockHidden = true
+                    bottomDock.animate().translationY(dp(96).toFloat()).alpha(0f).setDuration(180).start()
+                } else if ((dy < -10 || !rv.canScrollVertically(-1)) && dockHidden) {
+                    dockHidden = false
+                    bottomDock.animate().translationY(0f).alpha(1f).setDuration(180).start()
+                }
+            }
+        })
 
         menu.layoutManager = LinearLayoutManager(this)
         menu.adapter = menuAdapter
@@ -242,28 +269,43 @@ class MainActivity : BaseActivity() {
         if (narrow) {
             val width = minOf(dp(300), dp(resources.configuration.screenWidthDp.coerceAtLeast(320) - 56))
             side.layoutParams = FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START)
-            side.elevation = dp(12).toFloat()
+            side.setBackgroundColor(colorOf(R.color.surface))
+            side.elevation = dp(16).toFloat()
             side.visibility = if (drawerOpen) View.VISIBLE else View.GONE
             scrim.visibility = if (drawerOpen) View.VISIBLE else View.GONE
+            scrim.elevation = dp(14).toFloat()
+            bottomDock.visibility = View.VISIBLE
+            bottomDock.animate().cancel()
+            bottomDock.translationY = 0f
+            bottomDock.alpha = 1f
+            dockHidden = false
+            grid.setPadding(0, 0, 0, dp(92))
         } else {
             drawerOpen = false
-            side.layoutParams = LinearLayout.LayoutParams(dp(200), LinearLayout.LayoutParams.MATCH_PARENT)
-            side.elevation = 0f
+            side.layoutParams = LinearLayout.LayoutParams(dp(208), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(12), dp(12), 0, dp(12))
+            }
+            side.setBackgroundResource(R.drawable.bg_rail)
+            side.elevation = dp(8).toFloat()
             side.visibility = View.VISIBLE
             scrim.visibility = View.GONE
+            bottomDock.visibility = View.GONE
+            dockHidden = false
+            grid.setPadding(0, 0, 0, dp(16))
         }
+        syncDock()
         menuBtn.visibility = if (narrow) View.VISIBLE else View.GONE
         siteTag.visibility = if (narrow) View.VISIBLE else View.GONE
-        body.padH(dp(if (narrow) 8 else 20), top = dp(if (narrow) 8 else 16))
+        body.padH(dp(if (narrow) 10 else 20), top = dp(if (narrow) 10 else 16))
         titleView.textSize = if (narrow) 22f else 24f
 
         // Số cột theo bề ngang còn lại (TV 720p/1080p thường ~960dp → 5 cột; điện thoại dọc ~400dp → 3 cột)
         val widthDp = resources.configuration.screenWidthDp.takeIf { it > 0 }
             ?: (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
-        val span = max(3, (widthDp - if (narrow) 16 else 240) / 135)
+        val span = max(3, (widthDp - if (narrow) 20 else 260) / 135)
         // Dải vuốt ngang (trang chủ tổng hợp): thấy trọn span phim và một phần phim kế (bề ngang lưới: trừ lề, màn ngang
-        // trừ cả menu bên trái 200dp)
-        val stripW = (dp(widthDp - if (narrow) 16 else 240) / (span + 0.35f)).toInt()
+        // trừ cả rail nổi bên trái)
+        val stripW = (dp(widthDp - if (narrow) 20 else 260) / (span + 0.35f)).toInt()
         val changed = span != gridAdapter.spanCount || (grid.layoutManager as GridLayoutManager).spanCount != span ||
             narrow != layoutNarrow || stripW != gridAdapter.stripCellWidth
         layoutNarrow = narrow
@@ -615,6 +657,7 @@ class MainActivity : BaseActivity() {
                     .setItems(list.map { it.title }.toTypedArray()) { _, which ->
                         val c = list[which]
                         menuAdapter.active = entry
+                        syncDock()
                         titleView.text = c.title
                         search.visibility = View.GONE
                         showList(c.url)
@@ -696,6 +739,43 @@ class MainActivity : BaseActivity() {
         val active = menuAdapter.active
         menuAdapter.submit(items)
         menuAdapter.active = items.firstOrNull { it.kind == active?.kind && it.url == active?.url }
+        syncDock()
+    }
+
+    private fun openDockKind(kind: Kind) {
+        val entry = menuAdapter.items.firstOrNull { it.kind == kind } ?: when (kind) {
+            Kind.HOME -> Entry("Trang chủ", Kind.HOME)
+            Kind.SEARCH -> Entry("Tìm kiếm", Kind.SEARCH)
+            Kind.HISTORY -> Entry("Đang xem", Kind.HISTORY)
+            else -> return
+        }
+        onMenu(entry)
+    }
+
+    private fun syncDock() {
+        if (dockHidden && Screen.narrow(this)) {
+            dockHidden = false
+            bottomDock.animate().cancel()
+            bottomDock.translationY = 0f
+            bottomDock.alpha = 1f
+        }
+        val activeKind = menuAdapter.active?.kind
+        val activeTint = android.content.res.ColorStateList.valueOf(colorOf(R.color.brand))
+        val dimTint = android.content.res.ColorStateList.valueOf(colorOf(R.color.text_dim))
+        val activeText = colorOf(R.color.text)
+        val dimText = colorOf(R.color.text_dim)
+        fun bindTab(tab: View, iconId: Int, labelId: Int, selected: Boolean) {
+            tab.isSelected = selected
+            findViewById<android.widget.ImageView>(iconId).imageTintList = if (selected) activeTint else dimTint
+            findViewById<TextView>(labelId).apply {
+                setTextColor(if (selected) activeText else dimText)
+                setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            }
+        }
+        bindTab(dockHome, R.id.dockHomeIcon, R.id.dockHomeLabel, activeKind == Kind.HOME || activeKind == null)
+        bindTab(dockSearch, R.id.dockSearchIcon, R.id.dockSearchLabel, activeKind == Kind.SEARCH)
+        bindTab(dockHistory, R.id.dockHistoryIcon, R.id.dockHistoryLabel, activeKind == Kind.HISTORY)
+        bindTab(dockSettings, R.id.dockSettingsIcon, R.id.dockSettingsLabel, false)
     }
 
     private fun followsTitle(): String {
@@ -762,6 +842,7 @@ class MainActivity : BaseActivity() {
             else -> Unit
         }
         menuAdapter.active = entry
+        syncDock()
         titleView.text = entry.title
         search.visibility = if (entry.kind == Kind.SEARCH) View.VISIBLE else View.GONE
         moreFrom = null

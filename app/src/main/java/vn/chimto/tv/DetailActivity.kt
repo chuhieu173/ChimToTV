@@ -46,6 +46,14 @@ class DetailActivity : BaseActivity() {
     private lateinit var btnRelated: TextView
     private lateinit var epLabel: TextView
     private lateinit var groupRow: LinearLayout
+    private lateinit var rangeScroll: View
+    private lateinit var rangeRow: LinearLayout
+    private lateinit var descView: TextView
+    private lateinit var descMore: TextView
+    private var fullEpisodes: List<Episode> = emptyList()
+    private var rangeIndex = 0
+    private var descExpanded = false
+    private val chunkSize = 50
 
     private val adapter = EpisodeAdapter(::play)
 
@@ -82,6 +90,26 @@ class DetailActivity : BaseActivity() {
         btnRelated = findViewById(R.id.btnRelated)
         epLabel = findViewById(R.id.epLabel)
         groupRow = findViewById(R.id.groupRow)
+        rangeScroll = findViewById(R.id.rangeScroll)
+        rangeRow = findViewById(R.id.rangeRow)
+        descView = findViewById(R.id.desc)
+        descMore = findViewById(R.id.descMore)
+        val toggleDesc = {
+            descExpanded = !descExpanded
+            descView.maxLines = if (descExpanded) Int.MAX_VALUE else if (Screen.narrow(this)) 4 else 3
+            descMore.text = if (descExpanded) "Thu gọn" else "Xem thêm"
+        }
+        descView.setOnClickListener { toggleDesc() }
+        descMore.setOnClickListener { toggleDesc() }
+        findViewById<View>(R.id.poster).apply {
+            clipToOutline = true
+            val radius = dp(10).toFloat()
+            outlineProvider = object : android.view.ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: android.graphics.Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, radius)
+                }
+            }
+        }
 
         findViewById<TextView>(R.id.title).text = intent.getStringExtra("title")
         intent.getStringExtra("poster")?.let {
@@ -170,7 +198,7 @@ class DetailActivity : BaseActivity() {
         }
         (info.layoutParams as LinearLayout.LayoutParams).marginStart = dp(if (narrow) 14 else 24)
         findViewById<TextView>(R.id.title).textSize = if (narrow) 21f else 27f
-        findViewById<TextView>(R.id.desc).maxLines = if (narrow) 5 else 3
+        findViewById<TextView>(R.id.desc).maxLines = if (descExpanded) Int.MAX_VALUE else if (narrow) 4 else 3
         val inInfo = buttons.parent === info
         if (narrow && inInfo) {
             info.removeView(buttons)
@@ -201,7 +229,8 @@ class DetailActivity : BaseActivity() {
         // Quay lại từ trình phát: cập nhật "Xem tiếp" và đánh dấu tập đã xem
         if (detail != null) {
             updateButtons()
-            adapter.refreshWatched()
+            val activeUrl = Prefs.historyFor(detail!!.url)?.epUrl
+            adapter.refreshWatched(activeUrl)
             scrollToResume()
         }
     }
@@ -226,7 +255,17 @@ class DetailActivity : BaseActivity() {
             visibility = if (d.otherTitle == null) View.GONE else View.VISIBLE
         }
         findViewById<TextView>(R.id.info).text = d.info
-        findViewById<TextView>(R.id.desc).text = d.description
+        descView.text = d.description
+        descExpanded = false
+        descView.maxLines = if (Screen.narrow(this)) 4 else 3
+        descMore.text = "Xem thêm"
+        descMore.visibility = View.GONE
+        descView.post {
+            val truncated = descView.layout?.let { l ->
+                l.lineCount > 0 && l.getEllipsisCount(l.lineCount - 1) > 0
+            } ?: ((d.description?.length ?: 0) > 140)
+            descMore.visibility = if (truncated) View.VISIBLE else View.GONE
+        }
         d.poster?.let {
             ImageLoader.load(findViewById(R.id.poster), it)
             ImageLoader.load(findViewById(R.id.backdrop), it, maxWidth = 200)
@@ -285,6 +324,7 @@ class DetailActivity : BaseActivity() {
         section = row
         (groupRow.parent as View).visibility = if (row != null) View.GONE else View.VISIBLE
         (epLabel.parent as View).visibility = if (row == null && isMovie) View.GONE else View.VISIBLE
+        rangeScroll.visibility = if (row != null || isMovie || fullEpisodes.size <= chunkSize) View.GONE else View.VISIBLE
         showEpisodeLabel()
     }
 
@@ -322,12 +362,20 @@ class DetailActivity : BaseActivity() {
         if (d.groups.size < 2) return
         val inflater = LayoutInflater.from(this)
         for (g in d.groups) {
-            val b = inflater.inflate(R.layout.item_button, groupRow, false) as TextView
+            val b = inflater.inflate(R.layout.item_pill, groupRow, false) as TextView
             b.text = "${g.name} (${g.episodes.size})"
-            b.isActivated = g == group
+            val active = g == group
+            b.isActivated = active
+            b.isSelected = active
             b.setOnClickListener {
                 group = g
-                for (i in 0 until groupRow.childCount) groupRow.getChildAt(i).isActivated = groupRow.getChildAt(i) == b
+                for (i in 0 until groupRow.childCount) {
+                    val sel = groupRow.getChildAt(i) == b
+                    groupRow.getChildAt(i).apply {
+                        isActivated = sel
+                        isSelected = sel
+                    }
+                }
                 showEpisodes()
                 updateButtons()
             }
@@ -338,13 +386,69 @@ class DetailActivity : BaseActivity() {
     private fun showEpisodes() {
         val eps = group?.episodes.orEmpty()
         val movie = isMovie
-        adapter.submit(if (movie) emptyList() else if (ascending) eps else eps.reversed())
+        fullEpisodes = if (movie) emptyList() else if (ascending) eps else eps.reversed()
+        val activeUrl = detail?.let { Prefs.historyFor(it.url)?.epUrl }
+        val activeIdx = if (activeUrl != null) fullEpisodes.indexOfFirst { it.url == activeUrl } else -1
+        rangeIndex = if (activeIdx >= 0) activeIdx / chunkSize else 0
+        buildRangeChips()
+        applyEpisodeChunk()
         (epLabel.parent as View).visibility = if (movie) View.GONE else View.VISIBLE
         showEpisodeLabel()
         btnOrder.text = if (ascending) "Thứ tự: cũ → mới" else "Thứ tự: mới → cũ"
         btnOrder.visibility = if (eps.size > 1) View.VISIBLE else View.GONE
         btnJump.visibility = if (eps.size > 20) View.VISIBLE else View.GONE
         scrollToResume()
+    }
+
+    private fun buildRangeChips() {
+        rangeRow.removeAllViews()
+        if (isMovie || section != null || fullEpisodes.size <= chunkSize) {
+            rangeScroll.visibility = View.GONE
+            return
+        }
+        rangeScroll.visibility = View.VISIBLE
+        val inflater = LayoutInflater.from(this)
+        val chunkCount = (fullEpisodes.size + chunkSize - 1) / chunkSize
+        if (rangeIndex !in 0 until chunkCount) rangeIndex = 0
+        for (i in 0 until chunkCount) {
+            val start = i * chunkSize
+            val end = minOf(start + chunkSize, fullEpisodes.size)
+            val firstNum = EpisodeAdapter.numberOf(fullEpisodes[start].title) ?: (start + 1)
+            val lastNum = EpisodeAdapter.numberOf(fullEpisodes[end - 1].title) ?: end
+            val chip = inflater.inflate(R.layout.item_pill, rangeRow, false) as TextView
+            chip.text = "$firstNum - $lastNum"
+            val selected = i == rangeIndex
+            chip.isSelected = selected
+            chip.isActivated = selected
+            chip.setOnClickListener {
+                if (rangeIndex == i) return@setOnClickListener
+                rangeIndex = i
+                updateRangeSelection()
+                applyEpisodeChunk()
+            }
+            rangeRow.addView(chip)
+        }
+    }
+
+    private fun updateRangeSelection() {
+        for (k in 0 until rangeRow.childCount) {
+            val sel = k == rangeIndex
+            rangeRow.getChildAt(k).apply {
+                isSelected = sel
+                isActivated = sel
+            }
+        }
+    }
+
+    private fun applyEpisodeChunk() {
+        val activeUrl = detail?.let { Prefs.historyFor(it.url)?.epUrl }
+        if (fullEpisodes.isEmpty()) {
+            adapter.submit(emptyList(), activeUrl)
+            return
+        }
+        val start = (rangeIndex * chunkSize).coerceIn(0, fullEpisodes.size - 1)
+        val end = minOf(start + chunkSize, fullEpisodes.size)
+        adapter.submit(fullEpisodes.subList(start, end), activeUrl)
     }
 
     private fun showEpisodeLabel() {
@@ -401,21 +505,36 @@ class DetailActivity : BaseActivity() {
 
     /** Đưa tiêu điểm tới tập có số n (số đầu tiên trong tên tập: "Tập 120", "Tập 01", "120 - Vietsub"). */
     private fun jumpTo(n: Int) {
-        val i = adapter.indexOfNumber(n)
-        if (i < 0) {
+        val fullIdx = EpisodeAdapter.indexOfNumberIn(fullEpisodes, n)
+        if (fullIdx < 0) {
             Toast.makeText(this, "Không có tập $n trong danh sách này.", Toast.LENGTH_SHORT).show()
             return
         }
-        (episodes.layoutManager as GridLayoutManager).scrollToPositionWithOffset(i, 0)
-        episodes.post { episodes.findViewHolderForAdapterPosition(i)?.itemView?.focusForRemote() }
+        val targetRange = fullIdx / chunkSize
+        if (targetRange != rangeIndex) {
+            rangeIndex = targetRange
+            updateRangeSelection()
+            applyEpisodeChunk()
+        }
+        val localIdx = fullIdx - rangeIndex * chunkSize
+        (episodes.layoutManager as GridLayoutManager).scrollToPositionWithOffset(localIdx, 0)
+        episodes.post { episodes.findViewHolderForAdapterPosition(localIdx)?.itemView?.focusForRemote() }
     }
 
     /** Cuộn lưới tới tập đang xem dở để bấm ▼ là vào đúng chỗ. */
     private fun scrollToResume() {
         val d = detail ?: return
         val h = Prefs.historyFor(d.url) ?: return
-        val i = adapter.indexOf(h.epUrl)
-        if (i >= 0) (episodes.layoutManager as GridLayoutManager).scrollToPositionWithOffset(i, 0)
+        val fullIdx = fullEpisodes.indexOfFirst { it.url == h.epUrl }
+        if (fullIdx < 0) return
+        val targetRange = fullIdx / chunkSize
+        if (targetRange != rangeIndex) {
+            rangeIndex = targetRange
+            updateRangeSelection()
+            applyEpisodeChunk()
+        }
+        val localIdx = fullIdx - rangeIndex * chunkSize
+        (episodes.layoutManager as GridLayoutManager).scrollToPositionWithOffset(localIdx, 0)
     }
 
     private fun updateButtons() {
@@ -482,27 +601,32 @@ class DetailActivity : BaseActivity() {
 class EpisodeAdapter(private val onClick: (Episode) -> Unit) : RecyclerView.Adapter<EpisodeAdapter.Holder>() {
     companion object {
         private val NUMBER = Regex("""\d+""")
+        fun numberOf(title: String): Int? = NUMBER.find(title)?.value?.toIntOrNull()
+        fun indexOfNumberIn(list: List<Episode>, n: Int) = list.indexOfFirst { numberOf(it.title) == n }
     }
 
     class Holder(val text: TextView) : RecyclerView.ViewHolder(text)
 
     private var items: List<Episode> = emptyList()
     private var watched: Set<String> = emptySet()
+    private var activeEpUrl: String? = null
 
-    fun submit(list: List<Episode>) {
+    fun submit(list: List<Episode>, activeUrl: String? = activeEpUrl) {
         items = list
+        activeEpUrl = activeUrl
         watched = Prefs.watchedEpisodes()
         notifyDataSetChanged()
     }
 
-    fun refreshWatched() {
+    fun refreshWatched(activeUrl: String? = activeEpUrl) {
+        activeEpUrl = activeUrl
         watched = Prefs.watchedEpisodes()
         notifyDataSetChanged()
     }
 
     fun indexOf(url: String) = items.indexOfFirst { it.url == url }
 
-    fun indexOfNumber(n: Int) = items.indexOfFirst { NUMBER.find(it.title)?.value?.toIntOrNull() == n }
+    fun indexOfNumber(n: Int) = indexOfNumberIn(items, n)
 
     override fun getItemCount() = items.size
 
@@ -513,6 +637,7 @@ class EpisodeAdapter(private val onClick: (Episode) -> Unit) : RecyclerView.Adap
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val ep = items[position]
         holder.text.text = ep.title
+        holder.text.isSelected = ep.url == activeEpUrl
         holder.text.isActivated = ep.url in watched
         holder.text.setOnClickListener { onClick(ep) }
     }
