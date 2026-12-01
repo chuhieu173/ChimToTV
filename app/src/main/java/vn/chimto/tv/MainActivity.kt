@@ -327,6 +327,22 @@ class MainActivity : BaseActivity() {
         showSiteLabel()
         rebuildMenu()
         onMenu(homeEntry())
+        warmWebViewOnce()
+    }
+
+    /** Nạp sẵn thư viện Chromium của WebView một lần khi màn chính đã rảnh để lần phát phim đầu nhanh hơn. */
+    private fun warmWebViewOnce() {
+        if (webWarmed) return
+        webWarmed = true
+        mainHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            android.os.Looper.myQueue().addIdleHandler {
+                if (!isFinishing && !isDestroyed) {
+                    runCatching { android.webkit.WebView(applicationContext).destroy() }
+                }
+                false
+            }
+        }, 1500)
     }
 
     private fun homeEntry() = menuAdapter.items.first { it.kind == Kind.HOME }
@@ -1322,6 +1338,8 @@ class MainActivity : BaseActivity() {
     private var searchRun: SearchRun? = null
 
     private companion object {
+        private var webWarmed = false
+
         /** Hỏi cùng lúc tối đa 3 trang (TV box yếu: mỗi trang một kết nối HTTPS + đọc HTML). */
         const val SEARCH_AT_ONCE = 3
 

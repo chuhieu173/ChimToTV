@@ -219,11 +219,22 @@
       errorRetry: { maxNumRetry: 3, retryDelayMs: 1000, maxRetryDelayMs: 8000 } } };
   }
   // START > 0: app báo trước chỗ bắt đầu (xem tiếp / hết nhạc mở đầu) → tải thẳng đoạn ở đó
+  // startFragPrefetch + testBandwidth: false + ghi nhớ băng thông lần xem trước → có hình nhanh hơn ở lần mở tập
   // Bản hls.js đầy đủ (dexter.pw): phụ đề do trang này tự gắn (ở trên) — tắt phần phụ đề / chữ nhúng của hls.js
+  var savedBw = 0;
+  try { savedBw = parseFloat(localStorage.getItem('chimto_bw') || '0') || 0; } catch (e) {}
   var hls = new Hls({ pLoader: AdFreeLoader, fLoader: FragLoader, maxBufferLength: BUFFER, maxMaxBufferLength: 600, backBufferLength: 30,
     manifestLoadPolicy: load(Infinity), playlistLoadPolicy: load(10000), startPosition: START > 0 ? START : -1,
+    startFragPrefetch: true, testBandwidth: false, abrEwmaDefaultEstimate: savedBw >= 500000 ? savedBw : 1500000,
     enableWebVTT: false, enableIMSC1: false, enableCEA708Captions: false, subtitleDisplay: false,
     capLevelToPlayerSize: CAP, capLevelOnFPSDrop: CAP });
+  var bwSavedAt = 0;
+  hls.on(Hls.Events.FRAG_LOADED, function () {
+    var now = Date.now();
+    if (now - bwSavedAt < 10000 || !hls.bandwidthEstimate) return;
+    bwSavedAt = now;
+    try { localStorage.setItem('chimto_bw', String(Math.round(hls.bandwidthEstimate))); } catch (e) {}
+  });
 
   // Phục hồi khi lỗi hẳn: tối đa vài lần trong 2 phút (phim dài, mạng rớt lẻ tẻ cách xa nhau vẫn phục hồi được)
   var fixes = { media: [], net: [] };

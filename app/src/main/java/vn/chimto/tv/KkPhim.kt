@@ -48,11 +48,68 @@ object KkPhim {
      * vài giây, không báo lỗi). Trang tập lỗi mà nguồn dự phòng có tập này → chỉ phát bằng nguồn dự phòng.
      */
     fun source(d: FilmDetail, group: EpisodeGroup?, ep: Episode): EpisodeSource {
-        val backups = listOfNotNull(
+        val backups = backupSuppliers(d, group, ep)
+        return if (backups.isEmpty()) Site.source(ep.url) else combineAll(ep.url, { Site.source(ep.url) }, backups)
+    }
+
+    /**
+     * Phiên bản tối ưu thời gian mở phim: khi [waitForBackups] = false (người xem dùng server của trang), trang tập xong là
+     * trả về ngay mà không chờ KKPhim / NguonC; các nguồn dự phòng về sau sẽ gọi [onLateBackups] để gắn thêm vào menu ▼.
+     */
+    fun sourceFast(
+        d: FilmDetail,
+        group: EpisodeGroup?,
+        ep: Episode,
+        waitForBackups: Boolean = false,
+        onLateBackups: (List<Pair<Server, Video>>) -> Unit = {},
+    ): EpisodeSource {
+        val backups = backupSuppliers(d, group, ep)
+        if (backups.isEmpty()) return Site.source(ep.url)
+        return combineFast(ep.url, { Site.source(ep.url) }, backups, waitForBackups = waitForBackups, onLateBackups = onLateBackups)
+    }
+
+    private fun backupSuppliers(d: FilmDetail, group: EpisodeGroup?, ep: Episode): List<() -> List<Pair<Server, Video>>> =
+        listOfNotNull(
             if (appliesTo(d.url)) ({ servers(d, group, ep) }) else null,
             if (NguonC.appliesTo(d.url)) ({ NguonC.servers(d, group, ep) }) else null,
         )
-        return if (backups.isEmpty()) Site.source(ep.url) else combineAll(ep.url, { Site.source(ep.url) }, backups)
+
+    fun combineFast(
+        epUrl: String,
+        site: () -> EpisodeSource,
+        backups: List<() -> List<Pair<Server, Video>>>,
+        waitForBackups: Boolean = false,
+        waitMs: Long = 6_000,
+        failWaitMs: Long = 15_000,
+        onLateBackups: (List<Pair<Server, Video>>) -> Unit = {},
+    ): EpisodeSource {
+        if (waitForBackups) return combineAll(epUrl, site, backups, waitMs, failWaitMs)
+        val start = System.currentTimeMillis()
+        val tasks = backups.map { b -> FutureTask { runCatching(b).getOrDefault(emptyList()) } }
+        tasks.forEach { t -> thread(isDaemon = true, name = "backup") { t.run() } }
+        val src = runCatching(site)
+        src.onSuccess { s ->
+            val ready = tasks.filter { it.isDone }.flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
+            val pending = tasks.filter { !it.isDone }
+            if (pending.isNotEmpty() && !s.next) {
+                thread(isDaemon = true, name = "backup-late") {
+                    val deadline = start + waitMs.coerceAtLeast(8_000)
+                    val late = pending.flatMap { t ->
+                        runCatching { t.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), TimeUnit.MILLISECONDS) }
+                            .getOrDefault(emptyList())
+                    }
+                    if (late.isNotEmpty()) onLateBackups(late)
+                }
+            }
+            return attach(s, ready)
+        }
+        val deadline = start + failWaitMs
+        val extra = tasks.flatMap { t ->
+            runCatching { t.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), TimeUnit.MILLISECONDS) }
+                .getOrDefault(emptyList())
+        }
+        if (extra.isEmpty()) throw src.exceptionOrNull()!!
+        return EpisodeSource(epUrl, extra.map { it.first }, "", "", "", null, null, false, extra.associate { it.first.type to it.second })
     }
 
     fun combine(
@@ -89,8 +146,11 @@ object KkPhim {
      */
     fun attach(src: EpisodeSource, extra: List<Pair<Server, Video>>): EpisodeSource {
         if (extra.isEmpty() || src.next) return src
-        val own = if (src.pageMode) listOf(Server("Trình phát của trang", PAGE_SERVER)) else src.servers
-        return src.copy(servers = own + extra.map { it.first }, links = src.links + extra.associate { it.first.type to it.second })
+        val own = if (src.pageMode && src.servers.isEmpty()) listOf(Server("Trình phát của trang", PAGE_SERVER)) else src.servers
+        val existing = own.mapTo(HashSet()) { it.type }
+        val fresh = extra.filter { it.first.type !in existing }
+        if (fresh.isEmpty()) return src
+        return src.copy(servers = own + fresh.map { it.first }, links = src.links + fresh.associate { it.first.type to it.second })
     }
 
     /** Server KKPhim cho một tập (rỗng nếu KKPhim không có phim / tập này). Lỗi mạng → ngoại lệ. */

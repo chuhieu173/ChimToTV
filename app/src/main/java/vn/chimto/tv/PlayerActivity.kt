@@ -663,8 +663,16 @@ class PlayerActivity : BaseActivity() {
         if (!Prefs.privateMode) group?.name?.let(PlayStats::lang)?.let(Prefs::recordWatchLang)
         showLoading("Đang mở ${ep.title}…")
         val g = group
-        // Trang tập + server dự phòng KKPhim (tải song song; trang lỗi mà KKPhim có tập này thì vẫn phát được)
-        background({ KkPhim.source(d, g, ep) }) { r ->
+        // Trang tập + server dự phòng KKPhim / NguonC: dùng bản tải sẵn từ màn chi tiết nếu có; không thì tải nhanh
+        // (không bắt chờ nguồn dự phòng khi người xem dùng server của trang — nguồn dự phòng về sau tự gắn vào menu ▼)
+        background({
+            PlayPrefetch.takeSource(ep.url) ?: KkPhim.sourceFast(
+                d, g, ep,
+                waitForBackups = PlayPrefetch.shouldWaitForBackups(ep.url),
+            ) { late ->
+                mainHandler.post { appendBackups(ep.url, late) }
+            }
+        }) { r ->
             trace("trang tập")
             if (t != token) return@background
             r.onSuccess { src ->
@@ -691,6 +699,20 @@ class PlayerActivity : BaseActivity() {
                     playServer(pick)
                 }
             }.onFailure { showError("Không mở được ${ep.title}.\n${it.friendly()}") }
+        }
+    }
+
+    /** Nguồn dự phòng (KKPhim / NguonC) trả lời sau khi đã bắt đầu phát → gắn thêm vào menu ▼ mà không ngắt video. */
+    private fun appendBackups(epUrl: String, extra: List<Pair<Server, Video>>) {
+        if (isFinishing || isDestroyed || extra.isEmpty() || episodeUrl != epUrl) return
+        val cur = source ?: return
+        val updated = KkPhim.attach(cur, extra)
+        if (updated === cur) return
+        source = updated
+        buildServerButtons(updated)
+        val activeType = server?.type ?: if (pageMode) PAGE_SERVER else null
+        for (i in 0 until serverRow.childCount) {
+            serverRow.getChildAt(i).isActivated = serverRow.getChildAt(i).tag == activeType
         }
     }
 
@@ -723,7 +745,7 @@ class PlayerActivity : BaseActivity() {
         val t = ++token
         stopVideo()
         showLoading("Đang tải ${s?.label ?: "trình phát"}…")
-        background({ Site.video(src, s) }) { r ->
+        background({ PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s) }) { r ->
             trace("link trình phát")
             if (t != token) return@background
             r.onSuccess { v ->

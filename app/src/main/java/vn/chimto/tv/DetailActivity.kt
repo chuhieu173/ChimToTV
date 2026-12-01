@@ -442,6 +442,9 @@ class DetailActivity : BaseActivity() {
         btnFirst.visibility = if (eps.size > 1) View.VISIBLE else View.GONE
         btnFirst.text = "Xem từ ${eps.first().title}"
         btnFirst.setOnClickListener { play(eps.first()) }
+
+        val primary = resume ?: latest
+        PlayPrefetch.prefetch(d, d.groupOf(primary.url) ?: group, primary)
     }
 
     /**
@@ -465,6 +468,9 @@ class DetailActivity : BaseActivity() {
         btnFirst.visibility = if (resume != null && resume != first) View.VISIBLE else View.GONE
         btnFirst.text = "Xem từ ${name(first)}"
         btnFirst.setOnClickListener { play(first) }
+
+        val primary = resume ?: first
+        PlayPrefetch.prefetch(d, d.groupOf(primary.url) ?: group, primary)
     }
 
     private fun play(ep: Episode) {
