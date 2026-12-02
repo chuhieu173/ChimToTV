@@ -7,7 +7,6 @@ import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 
 /**
  * Server dự phòng KKPhim (API công khai phimapi.com) cho các trang tự có trình phát: yanhh3d, hoathinh3d.ee, hhkungfu
@@ -86,13 +85,13 @@ object KkPhim {
         if (waitForBackups) return combineAll(epUrl, site, backups, waitMs, failWaitMs)
         val start = System.currentTimeMillis()
         val tasks = backups.map { b -> FutureTask { runCatching(b).getOrDefault(emptyList()) } }
-        tasks.forEach { t -> thread(isDaemon = true, name = "backup") { t.run() } }
+        tasks.forEach { t -> AppPools.net.execute(t) }
         val src = runCatching(site)
         src.onSuccess { s ->
             val ready = tasks.filter { it.isDone }.flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
             val pending = tasks.filter { !it.isDone }
             if (pending.isNotEmpty() && !s.next) {
-                thread(isDaemon = true, name = "backup-late") {
+                AppPools.prefetch.execute {
                     val deadline = start + waitMs.coerceAtLeast(8_000)
                     val late = pending.flatMap { t ->
                         runCatching { t.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), TimeUnit.MILLISECONDS) }
@@ -128,7 +127,7 @@ object KkPhim {
     ): EpisodeSource {
         val start = System.currentTimeMillis()
         val tasks = backups.map { b -> FutureTask { runCatching(b).getOrDefault(emptyList()) } }
-        tasks.forEach { t -> thread(isDaemon = true, name = "backup") { t.run() } }
+        tasks.forEach { t -> AppPools.net.execute(t) }
         val src = runCatching(site)
         val deadline = start + if (src.isSuccess) waitMs else failWaitMs
         val extra = tasks.flatMap { t ->
@@ -234,31 +233,62 @@ object KkPhim {
 
     private fun get(url: String) = Http.get(url, mapOf("Accept" to "application/json")).body
 
+    private val SLUG_RE = Regex("""[a-z0-9-]+""")
+    private val PAREN_RE = Regex("""^(.+?)\s*\((.+)\)\s*$""")
+    private val DIGITS_RE = Regex("""\d+""")
+    private val DIACRITICS_RE = Regex("\\p{M}+")
+    private val NON_ALNUM_RE = Regex("[^a-z0-9]+")
+    private val SEASON_RE = Regex("""\b(phan|season|mua|part|ss)\s*(\d+)""")
+    private val WS_RE = Regex("\\s+")
+
     /** Slug của phim trong địa chỉ trang: ".../tu-tien/tien-nghich" → "tien-nghich". */
     fun slugOf(url: String): String? = runCatching { URI(url).path }.getOrNull()?.trimEnd('/')?.substringAfterLast('/')
-        ?.removeSuffix(".html")?.takeIf { Regex("""[a-z0-9-]+""").matches(it) }
+        ?.removeSuffix(".html")?.takeIf { SLUG_RE.matches(it) }
 
     fun matches(m: JSONObject, mine: Set<String>) = names(m).any { it in mine }
+
+    /** Chuẩn hoá trực tiếp từ chuỗi tên (không cần bọc JSONObject tạm). */
+    fun namesOf(vararg titles: String): Set<String> {
+        val out = HashSet<String>(titles.size * 2 + 2)
+        for (raw in titles) {
+            if (raw.isEmpty()) continue
+            addNameVariants(raw, out)
+        }
+        return out
+    }
+
+    private fun addNameVariants(raw: String, out: MutableSet<String>) {
+        val n = norm(raw)
+        if (n.isNotEmpty()) out += n
+        PAREN_RE.find(raw)?.let { p ->
+            val inner = norm(p.groupValues[2])
+            if (inner.isNotEmpty() && !DIGITS_RE.matches(inner)) {
+                val outer = norm(p.groupValues[1])
+                if (outer.isNotEmpty()) out += outer
+                out += inner
+            }
+        }
+    }
 
     /**
      * Các tên của một phim KKPhim (đã chuẩn hoá): tên, tên gốc; tên có phần trong ngoặc thì thêm phần ngoài / trong ngoặc
      * ("Thần Y Cổ Đại Ở Đô Thị (Đô Thị Cổ Tiên Y)") — trừ khi trong ngoặc chỉ là số phần ("Đấu Phá Thương Khung (Phần 5)").
      */
     fun names(m: JSONObject): Set<String> {
-        val out = HashSet<String>()
+        val out = HashSet<String>(6)
+        val n1 = str(m, "name")
+        if (n1.isNotEmpty()) addNameVariants(n1, out)
+        val n2 = str(m, "origin_name")
+        if (n2.isNotEmpty()) addNameVariants(n2, out)
         // NguonC: original_name có thể gồm nhiều tên cách nhau dấu phẩy ("Mu Shen Ji, Tales of Herding Gods")
-        val others = str(m, "original_name").split(',').map { it.trim() }.filter { it.isNotEmpty() }
-        for (raw in listOf(str(m, "name"), str(m, "origin_name")) + others) {
-            out += norm(raw)
-            Regex("""^(.+?)\s*\((.+)\)\s*$""").find(raw)?.let { p ->
-                val inner = norm(p.groupValues[2])
-                if (!inner.matches(Regex("""\d+"""))) {
-                    out += norm(p.groupValues[1])
-                    out += inner
-                }
+        val orig = str(m, "original_name")
+        if (orig.isNotEmpty()) {
+            for (part in orig.split(',')) {
+                val t = part.trim()
+                if (t.isNotEmpty()) addNameVariants(t, out)
             }
         }
-        return out - ""
+        return out
     }
 
     /**
@@ -267,10 +297,10 @@ object KkPhim {
      */
     fun norm(s: String): String {
         val t = Normalizer.normalize(s.replace('đ', 'd').replace('Đ', 'D'), Normalizer.Form.NFD)
-            .replace(Regex("\\p{M}+"), "").lowercase()
-            .replace(Regex("[^a-z0-9]+"), " ")
-            .replace(Regex("""\b(phan|season|mua|part|ss)\s*(\d+)"""), "$2")
-        return t.trim().replace(Regex("\\s+"), " ")
+            .replace(DIACRITICS_RE, "").lowercase()
+            .replace(NON_ALNUM_RE, " ")
+            .replace(SEASON_RE, "$2")
+        return t.trim().replace(WS_RE, " ")
     }
 
     private fun objects(a: JSONArray?): List<JSONObject> =

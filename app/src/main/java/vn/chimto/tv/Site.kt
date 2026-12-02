@@ -1,6 +1,5 @@
 package vn.chimto.tv
 
-import android.util.LruCache
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -99,9 +98,37 @@ object Site {
     /** Tiêu đề khối trên trang chủ. */
     private const val HEADING = ".cat-heading, .section-title"
 
-    private val detailCache = LruCache<String, FilmDetail>(30)
+    private const val DETAIL_TTL_MS = 3 * 60_000L
+    private const val DETAIL_CACHE_MAX = 30
 
-    fun cachedDetail(url: String): FilmDetail? = detailCache.get(url)
+    private val SKIP_CAT_RE = Regex("account|login|dang-nhap|lich-su|history|bookmark|theo-doi|sitemap|feed")
+    private val DIGITS_DOT_RE = Regex("""\d+(\.\d+)?""")
+    private val EP_TAP_RE = Regex("""(?i)t[aậ]p[\s\-_]*(\d+(?:\.\d+)?)""")
+    private val EP_ANY_RE = Regex("""(\d+(?:\.\d+)?)""")
+    private val AJAX_URL_RE = Regex("""ajax_url\s*=\s*['"]([^'"]+)['"]""")
+    private val MOVIE_ID_RE = Regex("""MovieInfo\s*=\s*\{\s*id:\s*(\d+)""")
+    private val PLAYER_URL_RE = Regex("""url:\s*['"]([^'"]*player\.php)['"]""")
+
+    private val detailCache = object : LinkedHashMap<String, Pair<Long, FilmDetail>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, FilmDetail>>?) = size > DETAIL_CACHE_MAX
+    }
+
+    fun cachedDetail(url: String): FilmDetail? = synchronized(detailCache) { detailCache[url]?.second }
+
+    private fun freshDetail(url: String): FilmDetail? {
+        val now = System.currentTimeMillis()
+        return synchronized(detailCache) {
+            detailCache[url]?.takeIf { now - it.first < DETAIL_TTL_MS }?.second
+        }
+    }
+
+    private fun putDetail(url: String, d: FilmDetail) {
+        synchronized(detailCache) { detailCache[url] = System.currentTimeMillis() to d }
+    }
+
+    internal fun clearDetailCache() {
+        synchronized(detailCache) { detailCache.clear() }
+    }
 
     private fun fetch(url: String, headers: Map<String, String> = emptyMap()): Document {
         val r = Http.get(url, headers)
@@ -176,7 +203,7 @@ object Site {
             val title = a.text().trim().ifEmpty { a.attr("title").trim() }
             if (url.isEmpty() || title.isEmpty() || url in out) continue
             if (hostOf(url) != home || URL(url).path.trim('/').isEmpty()) continue
-            if (Regex("account|login|dang-nhap|lich-su|history|bookmark|theo-doi|sitemap|feed").containsMatchIn(url)) continue
+            if (SKIP_CAT_RE.containsMatchIn(url)) continue
             out[url] = Category(title, url)
         }
         return out.values.toList()
@@ -217,6 +244,9 @@ object Site {
         private val API = Regex("""API_URL\s*=\s*["']([^"']*wp-json\\?/halim\\?/v1\\?/[a-z0-9-]+)["']""")
         private val SORT = Regex("""SORTBY\s*=\s*["']([a-z0-9_-]+)["']""")
         private val SCHEDULE = Regex("""API_URL\s*=\s*["']([^"']*wp-json\\?/movie-schedule\\?/v1\\?/daily)["']""")
+        private val PAGE_FIND = Regex("""[?&]page=(\d+)""")
+        private val PAGE_REPLACE = Regex("""([?&]page=)\d+""")
+        private val INT_ONLY = Regex("""^\d+$""")
         const val PER_PAGE = 20
 
         /** Trang 1 của API trong HTML (null = không phải trang kiểu này). */
@@ -233,8 +263,8 @@ object Site {
             val o = JSONObject(json)
             val items = o.optJSONArray("items") ?: return FilmPage(emptyList(), null)
             val films = List(items.length()) { i -> film(items.getJSONObject(i)) }.filterNotNull().distinctBy { it.url }
-            val page = Regex("""[?&]page=(\d+)""").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 1
-            val next = if (o.optBoolean("has_more") && films.isNotEmpty()) url.replace(Regex("""([?&]page=)\d+"""), "$1${page + 1}") else null
+            val page = PAGE_FIND.find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 1
+            val next = if (o.optBoolean("has_more") && films.isNotEmpty()) url.replace(PAGE_REPLACE, "$1${page + 1}") else null
             return FilmPage(films, next)
         }
 
@@ -246,7 +276,7 @@ object Site {
             val badge = it.optString("latest_episode").trim().let { ep ->
                 when {
                     ep.isEmpty() -> null
-                    Regex("""^\d+$""").matches(ep) -> "Tập $ep"
+                    INT_ONLY.matches(ep) -> "Tập $ep"
                     else -> ep
                 }
             } ?: rank.takeIf { r -> r > 0 }?.let { r -> "Top $r" }
@@ -315,7 +345,7 @@ object Site {
     /** Trang lịch chiếu yanhh3d: mỗi ngày nạp riêng qua admin-ajax (action yan_ajax_schedule), bắt đầu từ hôm nay. */
     private fun schedule(doc: Document, days: List<Element>): List<Section> {
         val scripts = doc.select("script").joinToString("\n") { it.data() }
-        val ajax = Regex("""ajax_url\s*=\s*['"]([^'"]+)['"]""").find(scripts)?.groupValues?.get(1)
+        val ajax = AJAX_URL_RE.find(scripts)?.groupValues?.get(1)
             ?: resolve(doc.location(), "/wp-admin/admin-ajax.php")
         val today = days.indexOfFirst { it.hasClass("active") }.coerceAtLeast(0)
         val ordered = days.drop(today) + days.take(today)
@@ -346,12 +376,13 @@ object Site {
 
     // ---- Chi tiết phim ----
 
-    fun detail(url: String): FilmDetail {
-        if (ApiSite.isKnown(url)) return ApiSite.detail(url).also { detailCache.put(url, it) }
+    fun detail(url: String, forceRefresh: Boolean = false): FilmDetail {
+        if (!forceRefresh) freshDetail(url)?.let { return it }
+        if (ApiSite.isKnown(url)) return ApiSite.detail(url).also { putDetail(url, it) }
         val doc = fetch(url)
-        if (isAppShell(doc) && ApiSite.probe(url)) return detail(url)
+        if (isAppShell(doc) && ApiSite.probe(url)) return detail(url, forceRefresh = true)
         val d = NextSite.data(doc)?.let { NextSite.detail(doc, it, url) } ?: parseDetail(doc, url)
-        return d.also { detailCache.put(url, it) }
+        return d.also { putDetail(url, it) }
     }
 
     fun parseDetail(doc: Document, url: String): FilmDetail {
@@ -410,7 +441,7 @@ object Site {
             val u = a.absUrl("href")
             if (u.isEmpty() || u in map) continue
             var title = a.text().trim().ifEmpty { a.attr("title").trim() }
-            if (title.matches(Regex("""\d+(\.\d+)?"""))) title = "Tập $title"
+            if (DIGITS_DOT_RE.matches(title)) title = "Tập $title"
             map[u] = Episode(title, u)
         }
         val eps = map.values.toList()
@@ -424,8 +455,7 @@ object Site {
 
     /** Số tập trong tên / đường dẫn tập: "Tập 165" → 165, "tap-08" → 8 (dùng cả để ghép tập với KKPhim). */
     fun epNumber(s: String): Double? =
-        (Regex("""(?i)t[aậ]p[\s\-_]*(\d+(?:\.\d+)?)""").find(s) ?: Regex("""(\d+(?:\.\d+)?)""").find(s))
-            ?.groupValues?.get(1)?.toDoubleOrNull()
+        (EP_TAP_RE.find(s) ?: EP_ANY_RE.find(s))?.groupValues?.get(1)?.toDoubleOrNull()
 
     // ---- Trang tập phim ----
 
@@ -447,7 +477,7 @@ object Site {
         val active = doc.selectFirst("a.ep-item.active[data-post-id], .halim-episode.active a[data-post-id], .active > a[data-post-id]")
             ?: doc.selectFirst("[data-post-id][data-ep]")
         val postId = active?.attr("data-post-id")?.takeIf { it.isNotEmpty() }
-            ?: Regex("""MovieInfo\s*=\s*\{\s*id:\s*(\d+)""").find(scripts)?.groupValues?.get(1)
+            ?: MOVIE_ID_RE.find(scripts)?.groupValues?.get(1)
             ?: ""
         val ep = active?.attr("data-ep")?.takeIf { it.isNotEmpty() }
             ?: epUrl.trimEnd('/').substringAfterLast('/').removeSuffix(".html")
@@ -455,7 +485,7 @@ object Site {
 
         // player.php kiểu "dox_ajax_player" (yanhh3d và các trang cùng nhóm)
         val playerUrl = if (scripts.contains("dox_ajax_player")) {
-            Regex("""url:\s*['"]([^'"]*player\.php)['"]""").find(scripts)?.groupValues?.get(1)?.let { resolve(epUrl, it) }
+            PLAYER_URL_RE.find(scripts)?.groupValues?.get(1)?.let { resolve(epUrl, it) }
                 ?: resolve(epUrl, "/player/player.php")
         } else {
             null

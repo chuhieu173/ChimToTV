@@ -33,6 +33,7 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
     private var responseHeaders = emptyMap<String, List<String>>()
     private var prefix: ByteArray? = null
     private var prefixPos = 0
+    private var prefixEnd = 0
 
     override fun open(dataSpec: DataSpec): Long {
         spec = dataSpec
@@ -131,8 +132,29 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
                     got += n
                 }
                 if (FilmHlsFilter.isPngHeader(head, got)) {
-                    replaceInput(FilmHlsFilter.unwrapPngTs(s.readBounded(32 * 1024 * 1024, head)))
-                } else if (got > 0) prefix = head.copyOf(got)
+                    // Stream PNG-disguised TS segments after probing at most 66KB instead of buffering up to 32MB in RAM.
+                    val probe = ByteArray(FilmHlsFilter.PNG_TS_PROBE_SIZE)
+                    head.copyInto(probe, 0, 0, got)
+                    var probeLen = got
+                    while (probeLen < probe.size) {
+                        val n = s.read(probe, probeLen, probe.size - probeLen)
+                        if (n < 0) break
+                        probeLen += n
+                    }
+                    val off = FilmHlsFilter.pngTsOffset(probe, probeLen)
+                    if (off > 0 && left != C.LENGTH_UNSET.toLong()) {
+                        left = (left - off).coerceAtLeast(0L)
+                    }
+                    if (off < probeLen) {
+                        prefix = probe
+                        prefixPos = off
+                        prefixEnd = probeLen
+                    }
+                } else if (got > 0) {
+                    prefix = head
+                    prefixPos = 0
+                    prefixEnd = got
+                }
             }
         } catch (e: IOException) {
             close()
@@ -158,10 +180,14 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
         val n = try {
             val head = prefix
             if (head != null) {
-                val count = minOf(want, head.size - prefixPos)
+                val count = minOf(want, prefixEnd - prefixPos)
                 head.copyInto(buffer, offset, prefixPos, prefixPos + count)
                 prefixPos += count
-                if (prefixPos == head.size) prefix = null
+                if (prefixPos >= prefixEnd) {
+                    prefix = null
+                    prefixPos = 0
+                    prefixEnd = 0
+                }
                 count
             } else input?.read(buffer, offset, want) ?: return C.RESULT_END_OF_INPUT
         } catch (e: IOException) {
@@ -186,6 +212,7 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
         conn = null
         prefix = null
         prefixPos = 0
+        prefixEnd = 0
         responseHeaders = emptyMap()
         uri = null
         code = -1
@@ -245,15 +272,63 @@ object FilmHlsFilter {
         return out.joinToString("\n")
     }
 
+    const val PNG_TS_SCAN_LIMIT = 65_536
+    const val PNG_TS_PROBE_SIZE = PNG_TS_SCAN_LIMIT + 564
+
     fun isPngHeader(b: ByteArray, len: Int = b.size) =
         len >= 4 && b[0] == 0x89.toByte() && b[1] == 0x50.toByte() && b[2] == 0x4e.toByte() && b[3] == 0x47.toByte()
 
-    fun unwrapPngTs(data: ByteArray): ByteArray {
-        if (!isPngHeader(data)) return data
-        for (i in 8 until minOf(data.size - 564, 65_536)) {
-            if ((0..3).all { data[i + it * 188] == 0x47.toByte() }) return data.copyOfRange(i, data.size)
+    /** Offset of the first MPEG-TS sync sequence (4x 0x47 at 188-byte stride) inside a PNG-wrapped segment, or 0 if none. */
+    fun pngTsOffset(data: ByteArray, len: Int = data.size): Int {
+        if (!isPngHeader(data, len)) return 0
+        val limit = minOf(len - 564, PNG_TS_SCAN_LIMIT)
+        for (i in 8 until limit) {
+            if (data[i] == 0x47.toByte() &&
+                data[i + 188] == 0x47.toByte() &&
+                data[i + 376] == 0x47.toByte() &&
+                data[i + 564] == 0x47.toByte()
+            ) {
+                return i
+            }
         }
-        return data
+        return 0
+    }
+
+    fun unwrapPngTs(data: ByteArray): ByteArray {
+        val off = pngTsOffset(data, data.size)
+        return if (off > 0) data.copyOfRange(off, data.size) else data
+    }
+
+    /** Streaming PNG-TS unwrap: probes at most [PNG_TS_PROBE_SIZE] bytes and streams the rest without buffering the whole segment. */
+    fun unwrapPngTsStream(input: InputStream): InputStream {
+        val probe = ByteArray(PNG_TS_PROBE_SIZE)
+        var probeLen = 0
+        while (probeLen < probe.size) {
+            val n = input.read(probe, probeLen, probe.size - probeLen)
+            if (n < 0) break
+            probeLen += n
+        }
+        val off = pngTsOffset(probe, probeLen)
+        return object : InputStream() {
+            private var pos = off
+            override fun read(): Int {
+                if (pos < probeLen) return probe[pos++].toInt() and 0xFF
+                return input.read()
+            }
+
+            override fun read(b: ByteArray, dstOff: Int, len: Int): Int {
+                if (len == 0) return 0
+                if (pos < probeLen) {
+                    val count = minOf(len, probeLen - pos)
+                    probe.copyInto(b, dstOff, pos, pos + count)
+                    pos += count
+                    return count
+                }
+                return input.read(b, dstOff, len)
+            }
+
+            override fun close() = input.close()
+        }
     }
 
     fun isPlaylist(path: String?, contentType: String?) = path.orEmpty().let {

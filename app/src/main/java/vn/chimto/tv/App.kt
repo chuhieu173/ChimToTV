@@ -2,8 +2,8 @@ package vn.chimto.tv
 
 import android.app.Application
 import android.os.Build
-import android.webkit.WebView
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 class App : Application() {
     override fun onCreate() {
@@ -12,7 +12,7 @@ class App : Application() {
         // tạo lại App trong từng tiến trình đó: chỉ khởi tạo app ở tiến trình chính (WebView không cho hai tiến trình dùng chung
         // thư mục dữ liệu — tiến trình con chạm vào WebView là văng).
         if (!isMainProcess()) return
-        System.setProperty("http.maxConnections", "12")
+        System.setProperty("http.maxConnections", "20")
         Prefs.init(this)
         Prefs.applyNetDefaults()
         Privacy.init(this)
@@ -21,12 +21,38 @@ class App : Application() {
         ImageLoader.init(this)
         ImdbTop.cacheDir = cacheDir
         Feed.init(this)
+        // Pre-warm cached Home snapshot and primary DoH/TLS connections immediately off the main thread.
+        HomeFeed.preloadLast(Prefs.profileId)
+        prewarmDns()
         AutoClear.init(this)
         AppUse.init(this)
-        SyncNet.init(this) // đồng bộ trong nhà (đã ghép máy thì mở cổng)
-        Iptv.init(this) // Truyền hình (danh sách kênh M3U)
         IptvReminders.attach(this) // nhắc giờ phát / bóng lăn
-        if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
+        // Keep IPTV & SyncNet crash-safe while moving non-critical cold-start work off the main thread when idle.
+        if (Prefs.iptvGet("iptv_lists").isNullOrBlank()) {
+            AppPools.maint.schedule({ Iptv.init(this) }, 1500, TimeUnit.MILLISECONDS)
+        } else {
+            Iptv.init(this)
+        }
+        val syncRaw = Prefs.syncPeersJson.trim()
+        if (syncRaw.isEmpty() || syncRaw == "[]") {
+            SyncNet.init(this) // unpaired: zero I/O, only stores applicationContext
+        } else {
+            // Paired: bind ServerSocket + NSD off the cold-start critical path (still well before syncSoon(1500)).
+            AppPools.bg.execute { SyncNet.init(this) }
+        }
+    }
+
+    private fun prewarmDns() {
+        if (!AppProxy.dohActive) return
+        val hosts = listOfNotNull(
+            "phimapi.com",
+            "phimimg.com",
+            "phim.nguonc.com",
+            Site.hostOf(Prefs.baseUrl),
+        ).distinct()
+        for (h in hosts) {
+            AppPools.net.execute { runCatching { Doh.resolveAll(h) } }
+        }
     }
 
     private fun isMainProcess(): Boolean {

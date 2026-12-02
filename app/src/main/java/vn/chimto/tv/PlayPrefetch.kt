@@ -3,7 +3,6 @@ package vn.chimto.tv
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 
 /**
  * Tải sẵn nguồn tập (EpisodeSource) và link trình phát (Video) ngay khi người xem mở màn chi tiết phim,
@@ -62,7 +61,7 @@ object PlayPrefetch {
             }
         }
         if (inFlightSource.putIfAbsent(url, task) == null) {
-            thread(isDaemon = true, name = "prefetch-ep") { task.run() }
+            AppPools.prefetch.execute(task)
         }
     }
 
@@ -96,7 +95,7 @@ object PlayPrefetch {
             }
         }
         if (inFlightVideo.putIfAbsent(key, task) == null) {
-            thread(isDaemon = true, name = "prefetch-vid") { task.run() }
+            AppPools.prefetch.execute(task)
         }
     }
 

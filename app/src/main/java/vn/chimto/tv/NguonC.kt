@@ -23,6 +23,21 @@ object NguonC {
 
     private const val TTL = 10 * 60_000L
     private const val MISS_TTL = 30 * 60_000L
+    private const val DETAIL_TTL_MS = 5 * 60_000L
+    private const val DETAIL_CACHE_MAX = 20
+
+    private val SV_RE = Regex("""[?&]sv=(\d+)""")
+
+    /** 5-min LRU cache of raw film detail JSON so [source] hits RAM in 0ms right after [detail]. */
+    private val detailJsonCache = object : LinkedHashMap<String, Pair<Long, JSONObject>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?) = size > DETAIL_CACHE_MAX
+    }
+
+    internal var fetcher: (String) -> String = { u -> Http.get(u, mapOf("Accept" to "application/json")).body }
+
+    internal fun clearDetailCache() {
+        synchronized(detailJsonCache) { detailJsonCache.clear() }
+    }
 
     private val MENU = listOf(
         "Hoạt hình" to "films/danh-sach/hoat-hinh",
@@ -104,13 +119,28 @@ object NguonC {
         return Film("$origin/phim/$slug", name, poster, NextSite.badge(str(m, "current_episode")))
     }
 
-    fun detail(url: String): FilmDetail {
-        val film = filmUrl(url)
-        return parseDetail(get(detailApi(film)), film)
+    private fun cachedDetailJson(film: String): JSONObject? {
+        val now = System.currentTimeMillis()
+        return synchronized(detailJsonCache) {
+            detailJsonCache[film]?.takeIf { now - it.first < DETAIL_TTL_MS }?.second
+        }
     }
 
-    fun parseDetail(body: String, url: String): FilmDetail {
-        val m = JSONObject(body).optJSONObject("movie") ?: throw IOException("Không đọc được thông tin phim")
+    private fun fetchDetailJson(film: String): JSONObject {
+        val root = JSONObject(get(detailApi(film)))
+        synchronized(detailJsonCache) { detailJsonCache[film] = System.currentTimeMillis() to root }
+        return root
+    }
+
+    fun detail(url: String): FilmDetail {
+        val film = filmUrl(url)
+        return parseDetail(fetchDetailJson(film), film)
+    }
+
+    fun parseDetail(body: String, url: String): FilmDetail = parseDetail(JSONObject(body), url)
+
+    fun parseDetail(root: JSONObject, url: String): FilmDetail {
+        val m = root.optJSONObject("movie") ?: throw IOException("Không đọc được thông tin phim")
         val desc = str(m, "description").takeIf { it.isNotEmpty() }?.let { Jsoup.parse(it).text().trim() }?.ifEmpty { null }
         val cats = categories(m)
         val info = listOf(
@@ -149,8 +179,9 @@ object NguonC {
 
     fun source(epUrl: String): EpisodeSource {
         val film = filmUrl(epUrl)
-        val root = JSONObject(get(detailApi(film))).optJSONObject("movie") ?: throw IOException("Không đọc được thông tin phim")
-        val sv = Regex("""[?&]sv=(\d+)""").find(epUrl)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val root = (cachedDetailJson(film) ?: fetchDetailJson(film)).optJSONObject("movie")
+            ?: throw IOException("Không đọc được thông tin phim")
+        val sv = SV_RE.find(epUrl)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val tap = URI(epUrl).path.trimEnd('/').substringAfterLast('/')
         val servers = objects(root.optJSONArray("episodes"))
         val e = (listOfNotNull(servers.getOrNull(sv)) + servers).firstNotNullOfOrNull { s ->
@@ -253,7 +284,7 @@ object NguonC {
         return o.optJSONObject("movie")
     }
 
-    private fun get(url: String) = Http.get(url, mapOf("Accept" to "application/json")).body
+    private fun get(url: String) = fetcher(url)
 
     private fun objects(a: JSONArray?): List<JSONObject> =
         if (a == null) emptyList() else (0 until a.length()).mapNotNull { a.optJSONObject(it) }

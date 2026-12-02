@@ -1,5 +1,6 @@
 package vn.chimto.tv
 
+import android.webkit.WebView
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -18,7 +19,14 @@ import java.net.Proxy
 object AppProxy {
     private var bridge: Socks5Bridge? = null
     private var bridgeConfig: RouteConfig? = null
-    private var webViewSet = false
+    private val webViewLock = Any()
+    @Volatile private var webViewSet = false
+    @Volatile private var webViewSynced = true
+    @Volatile private var desiredWebViewPort: Int? = null
+    @Volatile private var debugWebEnabled = false
+
+    @Volatile private var cachedHostsVer: Long = -1L
+    @Volatile private var cachedHosts: Set<String> = emptySet()
 
     /** WebView của TV không có ProxyController (bản quá cũ) → trình phát / Duyệt web vẫn đi thẳng. */
     var webViewSupported = true
@@ -60,7 +68,16 @@ object AppProxy {
         bridge = c?.let { cfg -> runCatching { Socks5Bridge({ cfg }, ::siteHosts) }.getOrNull() }
         if (BuildConfig.DEBUG) bridge?.debugLog = { android.util.Log.d("ChimToTtl", it) }
         bridgeConfig = c
-        setWebView(localPort())
+        val port = localPort()
+        synchronized(webViewLock) {
+            desiredWebViewPort = port
+            if (webViewSet) {
+                applyWebViewLocked(port)
+            } else {
+                // Defer ProxyController until the first WebView is actually created so cold start never loads Chromium.
+                webViewSynced = (port == null)
+            }
+        }
     }
 
     /** Số gói bắt tay đã gửi đảo thứ tự (Vượt chặn mức 2) từ lúc mở cổng nội bộ — để thử. */
@@ -96,12 +113,38 @@ object AppProxy {
      */
     fun statsHost(host: String?): String? = if (videoViaProxy) "$host·proxy" else host
 
-    private fun siteHosts(): Set<String> = (Prefs.sites + Prefs.baseUrl).mapNotNull { Site.hostOf(it) }.toSet()
+    private fun siteHosts(): Set<String> {
+        val ver = Prefs.sitesVersion
+        if (ver == cachedHostsVer) return cachedHosts
+        val built = (Prefs.sites + Prefs.baseUrl).mapNotNull { Site.hostOf(it) }.toSet()
+        cachedHosts = built
+        cachedHostsVer = ver
+        return built
+    }
 
-    private fun setWebView(port: Int?) {
-        if (port == null && !webViewSet) return // chưa từng đặt: khỏi nạp WebView lúc mở app
+    /**
+     * Register (or update) WebView's ProxyController override lazily right before any WebView is created.
+     * Calling this instead of touching ProxyController in App.onCreate avoids loading Chromium (~1s) at cold start.
+     */
+    fun ensureWebViewProxy() {
+        if (webViewSynced && (!BuildConfig.DEBUG || debugWebEnabled)) return
+        synchronized(webViewLock) {
+            if (BuildConfig.DEBUG && !debugWebEnabled) {
+                runCatching { WebView.setWebContentsDebuggingEnabled(true) }
+                debugWebEnabled = true
+            }
+            if (!webViewSynced) applyWebViewLocked(desiredWebViewPort)
+        }
+    }
+
+    private fun applyWebViewLocked(port: Int?) {
+        if (port == null && !webViewSet) {
+            webViewSynced = true
+            return
+        }
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
             webViewSupported = false
+            webViewSynced = true
             return
         }
         val pc = ProxyController.getInstance()
@@ -113,5 +156,6 @@ object AppProxy {
             pc.setProxyOverride(ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:$port").build(), { it.run() }, {})
             webViewSet = true
         }
+        webViewSynced = true
     }
 }

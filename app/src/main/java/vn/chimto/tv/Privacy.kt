@@ -2,7 +2,6 @@ package vn.chimto.tv
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.webkit.UserAgentMetadata
 import androidx.webkit.WebSettingsCompat
@@ -20,17 +19,16 @@ import androidx.webkit.WebViewFeature
 object Privacy {
     /** Dùng khi chưa biết số phiên bản Chromium của máy (chưa từng nạp WebView). */
     private const val FALLBACK_MAJOR = "138"
+    private val CHROME_MAJOR = Regex("""Chrome/(\d+)""")
 
     @Volatile var userAgent: String = reduce("Chrome/$FALLBACK_MAJOR.0.0.0 Mobile")
         private set
 
-    /** Lúc mở app: lấy User-Agent đã lưu; lần đầu (mới cài / cập nhật) thì hỏi WebView ngay. */
+    /** Lúc mở app: lấy User-Agent đã lưu; chưa có thì dùng bản dự phòng, cập nhật khi lần đầu mở WebView (không nạp WebView lúc mở app). */
     fun init(context: Context) {
         Prefs.userAgent?.let {
             userAgent = it
-            return
         }
-        runCatching { learn(WebSettings.getDefaultUserAgent(context)) }
     }
 
     /** UA mặc định của WebView → UA rút gọn, lưu cho lần sau (WebView tự cập nhật thì số phiên bản đổi theo). */
@@ -46,7 +44,7 @@ object Privacy {
      * like Gecko) Chrome/138.0.0.0 Mobile Safari/537.36"
      */
     fun reduce(webViewUa: String): String {
-        val major = Regex("""Chrome/(\d+)""").find(webViewUa)?.groupValues?.get(1) ?: FALLBACK_MAJOR
+        val major = CHROME_MAJOR.find(webViewUa)?.groupValues?.get(1) ?: FALLBACK_MAJOR
         val mobile = if (" Mobile" in webViewUa) " Mobile" else ""
         return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0$mobile Safari/537.36"
     }
@@ -54,6 +52,7 @@ object Privacy {
     /** Gọi khi dựng mỗi WebView của app (trình phát, Duyệt web). */
     @SuppressLint("RestrictedApi") // REQUESTED_WITH_HEADER_ALLOW_LIST đánh dấu nội bộ nhưng tài liệu androidx.webkit dùng đúng cách này
     fun apply(web: WebView) {
+        AppProxy.ensureWebViewProxy()
         val s = web.settings
         learn(s.userAgentString)
         s.userAgentString = userAgent
@@ -62,7 +61,7 @@ object Privacy {
             WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, emptySet())
         }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-            val major = Regex("""Chrome/(\d+)""").find(userAgent)?.groupValues?.get(1) ?: FALLBACK_MAJOR
+            val major = CHROME_MAJOR.find(userAgent)?.groupValues?.get(1) ?: FALLBACK_MAJOR
             val brand = UserAgentMetadata.BrandVersion.Builder()
                 .setBrand("Chromium").setMajorVersion(major).setFullVersion("$major.0.0.0").build()
             WebSettingsCompat.setUserAgentMetadata(

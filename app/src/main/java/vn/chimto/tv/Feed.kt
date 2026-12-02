@@ -5,9 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
-import java.util.Calendar
-import java.util.TimeZone
-import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Thể loại / quốc gia / loại phim theo slug của KKPhim (hanh-dong, trung-quoc; loại: hoathinh, series, single, tvshows). */
 data class Tags(val genres: List<String>, val countries: List<String>, val type: String?) {
@@ -108,19 +106,24 @@ object Feed {
     private val REST = longArrayOf(30 * 60_000L, 2 * 3_600_000L, 6 * 3_600_000L)
 
     private var dir: File? = null
-    /**
-     * Luồng tải ưu tiên thấp hơn màn hình một chút (4): TV yếu vẫn vẽ mượt trong lúc tải. Không dùng mức «nền» (10) — Android
-     * dồn luồng nền vào nhóm bị giới hạn CPU, tải chậm hẳn (đo trên TV box: nguồn API quá 6 giây).
-     */
-    private val pool = Executors.newFixedThreadPool(6) { r ->
-        Thread({
-            runCatching { android.os.Process.setThreadPriority(4) }
-            r.run()
-        }, "feed").apply { isDaemon = true }
+    private val dirReady = AtomicBoolean(false)
+    private val HEX = "0123456789abcdef".toCharArray()
+    private val md5Local = object : ThreadLocal<MessageDigest>() {
+        override fun initialValue(): MessageDigest = MessageDigest.getInstance("MD5")
     }
 
     fun init(context: Context) {
-        dir = File(context.filesDir, "feed").apply { mkdirs() }
+        dir = File(context.filesDir, "feed")
+        dirReady.set(false)
+    }
+
+    private fun ensureDir(): File? {
+        val d = dir ?: return null
+        if (!dirReady.get()) {
+            d.mkdirs()
+            dirReady.set(true)
+        }
+        return d
     }
 
     // ---- Đọc danh sách của từng nguồn ----
@@ -155,16 +158,20 @@ object Feed {
 
     /** Phim từ trang web / CLB Phim Xưa (chỉ có tên, ảnh, nhãn tập). */
     fun fromFilms(films: List<Film>): List<FeedItem> = films.map { f ->
-        FeedItem(f.url, f.title, f.poster, f.badge, KkPhim.names(JSONObject().put("name", f.title)), null, 0, epOf(f.badge), null)
+        FeedItem(f.url, f.title, f.poster, f.badge, KkPhim.namesOf(f.title), null, 0, epOf(f.badge), null)
     }.distinctBy { it.url }
+
+    private val EP_TAP = Regex("""(?i)t[aậ]p\s*(\d+(?:\.\d+)?)""")
+    private val EP_RATIO = Regex("""(\d+)\s*/\s*(\d+|\?+)""")
+    private val EP_NUM = Regex("""^(\d+(?:\.\d+)?)$""")
 
     /** Số tập trong nhãn: "Tập 108", "Hoàn Tất (16/16)", "108/120", "108"; "Full", "Top 1", "HD" → null. */
     fun epOf(label: String?): Double? {
         val s = label?.trim().orEmpty()
         if (s.isEmpty()) return null
-        Regex("""(?i)t[aậ]p\s*(\d+(?:\.\d+)?)""").find(s)?.let { return it.groupValues[1].toDouble() }
-        Regex("""(\d+)\s*/\s*(\d+|\?+)""").find(s)?.let { return it.groupValues[1].toDouble() }
-        Regex("""^(\d+(?:\.\d+)?)$""").find(s)?.let { return it.groupValues[1].toDouble() }
+        EP_TAP.find(s)?.let { return it.groupValues[1].toDouble() }
+        EP_RATIO.find(s)?.let { return it.groupValues[1].toDouble() }
+        EP_NUM.find(s)?.let { return it.groupValues[1].toDouble() }
         return null
     }
 
@@ -174,9 +181,7 @@ object Feed {
     fun time(s: String?): Long {
         val m = ISO.find(s ?: return 0) ?: return 0
         val g = m.groupValues
-        val c = Calendar.getInstance(TimeZone.getTimeZone("UTC"))
-        c.clear()
-        c.set(g[1].toInt(), g[2].toInt() - 1, g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6].ifEmpty { "0" }.toInt())
+        val millis = utcMillis(g[1].toInt(), g[2].toInt(), g[3].toInt(), g[4].toInt(), g[5].toInt(), g[6].ifEmpty { "0" }.toInt())
         val zone = g[7]
         val offset = when {
             zone == "Z" -> 0
@@ -187,7 +192,18 @@ object Feed {
                 if (zone[0] == '-') -min else min
             }
         }
-        return c.timeInMillis - offset * 60_000L
+        return millis - offset * 60_000L
+    }
+
+    /** Zero-allocation Gregorian civil date/time → UTC epoch millis (Howard Hinnant algorithm). */
+    private fun utcMillis(year: Int, month: Int, day: Int, hour: Int, min: Int, sec: Int): Long {
+        val y = year - if (month <= 2) 1 else 0
+        val era = (if (y >= 0) y else y - 399) / 400
+        val yoe = y - era * 400
+        val doy = (153 * (month + if (month > 2) -3 else 9) + 2) / 5 + day - 1
+        val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        val days = era * 146097L + doe - 719468L
+        return (((days * 24L + hour) * 60L + min) * 60L + sec) * 1000L
     }
 
     private fun year(o: JSONObject): Int? = o.opt("year")?.toString()?.trim()?.toIntOrNull()?.takeIf { it in 1900..2100 }
@@ -259,9 +275,17 @@ object Feed {
     }
 
     /** Tải các nguồn (gọi từ luồng nền). Trả về khi mọi nguồn xong / quá hạn — nguồn quá hạn vẫn chạy tiếp để lưu bản mới. */
-    fun load(reqs: List<Req>): List<Result> {
+    fun load(reqs: List<Req>): List<Result> = load(reqs, null)
+
+    /**
+     * Event-driven parallel source loader (replaces 80ms busy polling): wakes immediately on each completion and optionally
+     * pushes intermediate results to [onProgress] so UI can render fast APIs ahead of slow HTML sources.
+     */
+    fun load(reqs: List<Req>, onProgress: ((List<Result>) -> Unit)?): List<Result> {
+        if (reqs.isEmpty()) return emptyList()
         val t0 = System.currentTimeMillis()
-        val jobs = ArrayList<Job?>()
+        val jobs = ArrayList<Job?>(reqs.size)
+        val signal = Object()
         // Một lượt tải có thể hỏi một nguồn nhiều lần (KKPhim: mới cập nhật + các hàng gợi ý) — chỉ tính một lần lỗi mỗi lượt
         val failedHosts = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
         fun failedOnce(host: String) {
@@ -275,7 +299,7 @@ object Feed {
                 continue
             }
             val job = Job(r)
-            pool.execute {
+            AppPools.net.execute {
                 job.startedAt = System.currentTimeMillis()
                 try {
                     // Bản debug: tệp files/feed_fail_<tên miền> (hoặc feed_fail_all) → nguồn đó giả lỗi, để thử trên TV thật
@@ -298,22 +322,34 @@ object Feed {
                     if (!job.counted) failedOnce(r.host)
                 } finally {
                     job.finishedAt = System.currentTimeMillis()
+                    synchronized(signal) { signal.notifyAll() }
                 }
             }
             jobs += job
         }
+        var lastEmit = t0
+        var lastOkCount = 0
         while (true) {
             val now = System.currentTimeMillis()
             var waiting = false
+            var nextWake = t0 + TOTAL
+            var okCount = 0
             for ((i, j) in jobs.withIndex()) {
-                if (j == null || results[i] != null) continue
-                val ms = (if (j.finishedAt > 0) j.finishedAt else now) - (j.startedAt.takeIf { it > 0 } ?: now)
+                val cur = results[i]
+                if (cur != null) {
+                    if (cur.state == State.OK) okCount++
+                    continue
+                }
+                if (j == null) continue
+                val started = j.startedAt
+                val ms = (if (j.finishedAt > 0) j.finishedAt else now) - (if (started > 0) started else now)
                 when {
                     j.done != null -> j.done!!.let { d ->
                         results[i] = Result(j.req, State.OK, d.items, d.categories, null, false, ms, now, d.movedTo)
+                        okCount++
                     }
                     j.failed != null -> results[i] = cached(j.req, friendly(j.failed!!), resting = false, ms = ms)
-                    j.startedAt > 0 && now - j.startedAt > TIMEOUT -> {
+                    started > 0 && now - started > TIMEOUT -> {
                         // Nguồn chạy quá 6 giây: tính một lần lỗi (về muộn vẫn lưu bản mới cho lần sau)
                         j.counted = true
                         failedOnce(j.req.host)
@@ -322,11 +358,29 @@ object Feed {
                     // Hết thời gian cả lượt mà phần này mới chạy / chưa tới lượt (TV yếu, nhiều phần): dùng bản lưu, không
                     // tính là lỗi của nguồn
                     now - t0 > TOTAL -> results[i] = cached(j.req, null, resting = false, ms = ms)
-                    else -> waiting = true
+                    else -> {
+                        waiting = true
+                        if (started > 0) nextWake = minOf(nextWake, started + TIMEOUT)
+                    }
                 }
             }
             if (!waiting) break
-            Thread.sleep(80)
+            if (onProgress != null && okCount > lastOkCount && now - lastEmit >= 400L) {
+                lastOkCount = okCount
+                lastEmit = now
+                val partial = reqs.indices.map { idx ->
+                    results[idx] ?: cached(reqs[idx], null, resting = false, ms = now - t0)
+                }
+                runCatching { onProgress(partial) }
+            }
+            val waitMs = (nextWake - System.currentTimeMillis()).coerceIn(1L, 500L)
+            synchronized(signal) {
+                // Re-check inside monitor so a notifyAll() between scan and wait is never lost.
+                val anyReady = jobs.indices.any { idx ->
+                    results[idx] == null && jobs[idx]?.let { it.done != null || it.failed != null } == true
+                }
+                if (!anyReady) runCatching { signal.wait(waitMs) }
+            }
         }
         if (BuildConfig.DEBUG) results.forEach { r ->
             android.util.Log.d("ChimToFeed", "${r!!.req.key} ${r.state} ${r.ms} ms ${r.items.size} phim ${r.error ?: ""}${if (r.resting) " (tạm nghỉ)" else ""}")
@@ -389,16 +443,42 @@ object Feed {
     fun readText(key: String): String? = fileOf(key)?.takeIf { it.exists() }?.let { runCatching { it.readText() }.getOrNull() }
 
     private fun fileOf(key: String): File? {
-        val d = dir ?: return null
-        val h = MessageDigest.getInstance("MD5").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
-        return File(d, "$h.json")
+        val d = ensureDir() ?: return null
+        val md = md5Local.get()!!
+        md.reset()
+        val digest = md.digest(key.toByteArray())
+        val out = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            out[i * 2] = HEX[v ushr 4]
+            out[i * 2 + 1] = HEX[v and 0x0F]
+        }
+        return File(d, "${String(out)}.json")
     }
 
-    // ---- Tình trạng nguồn ----
+    // ---- Tình trạng nguồn (in-memory cached, auto-syncs if Prefs changes) ----
+
+    private var healthMem: JSONObject? = null
+    private var healthMemOf: String? = null
 
     /** host → {f: lỗi liên tiếp, r: tạm nghỉ tới (ms), l: số lần đã tạm nghỉ liên tiếp}. */
     @Synchronized
-    private fun health(): JSONObject = runCatching { JSONObject(Prefs.feedHealth) }.getOrDefault(JSONObject())
+    private fun health(): JSONObject {
+        val raw = Prefs.feedHealth
+        if (raw != healthMemOf || healthMem == null) {
+            healthMem = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+            healthMemOf = raw
+        }
+        return healthMem!!
+    }
+
+    @Synchronized
+    private fun saveHealth(h: JSONObject) {
+        val raw = h.toString()
+        healthMem = h
+        healthMemOf = raw
+        Prefs.feedHealth = raw
+    }
 
     @Synchronized
     fun resting(host: String): Boolean = (health().optJSONObject(host)?.optLong("r") ?: 0) > System.currentTimeMillis()
@@ -416,7 +496,7 @@ object Feed {
         val h = health()
         if (!h.has(host)) return
         h.remove(host)
-        Prefs.feedHealth = h.toString()
+        saveHealth(h)
     }
 
     @Synchronized
@@ -430,13 +510,13 @@ object Feed {
             o.put("r", System.currentTimeMillis() + REST[level.coerceAtMost(REST.size - 1)]).put("l", level + 1).put("f", 0)
         }
         h.put(host, o)
-        Prefs.feedHealth = h.toString()
+        saveHealth(h)
     }
 
     /** «Thử lại ngay» trong Cài đặt: bỏ tạm nghỉ của mọi nguồn. */
     @Synchronized
     fun clearRest() {
-        Prefs.feedHealth = "{}"
+        saveHealth(JSONObject())
     }
 
     private fun objects(a: JSONArray?): List<JSONObject> =

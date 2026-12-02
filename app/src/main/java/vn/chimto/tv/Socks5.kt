@@ -530,7 +530,17 @@ class Socks5Bridge(private val config: () -> RouteConfig?, private val siteHosts
 
     private fun isSite(host: String): Boolean {
         val h = host.lowercase().trimEnd('.')
-        return siteHosts().any { h == it || h.endsWith(".$it") }
+        val sites = siteHosts()
+        if (sites is Set<*>) {
+            if (h in sites) return true
+            var dot = h.indexOf('.')
+            while (dot >= 0) {
+                if (h.substring(dot + 1) in sites) return true
+                dot = h.indexOf('.', dot + 1)
+            }
+            return false
+        }
+        return sites.any { h == it || h.endsWith(".$it") }
     }
 
     private fun noteError(message: String?) {

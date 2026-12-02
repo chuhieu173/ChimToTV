@@ -6,6 +6,7 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.FutureTask
 import kotlin.math.pow
 
 /** Thẻ phim của trang chủ tổng hợp. links: các nguồn có phim này, nguồn mở trước đứng đầu. */
@@ -646,9 +647,11 @@ object HomeFeed {
         return req to url
     }
 
+    private val NEWEST_RE = Regex("(?i)mới|cập nhật|update|new")
+
     /** Khối «mới cập nhật» của trang web (không có thì khối lớn nhất / mọi khối). */
     private fun newestOf(h: Home): List<Film> {
-        val fresh = h.sections.filter { Regex("(?i)mới|cập nhật|update|new").containsMatchIn(it.title) }
+        val fresh = h.sections.filter { NEWEST_RE.containsMatchIn(it.title) }
         val pick = fresh.ifEmpty { h.sections.filter { it.films.size >= 6 }.take(1) }.ifEmpty { h.sections }
         return pick.flatMap { it.films }.distinctBy { it.url }
     }
@@ -669,10 +672,22 @@ object HomeFeed {
     // ---- Trang chủ lần trước (mở app là hiện ngay) ----
 
     private fun lastKey(pid: String) = "last|$pid"
+    @Volatile private var preloadedLast: Pair<String, FutureTask<Snapshot?>>? = null
+
+    /**
+     * Pre-read & parse the last cached Home snapshot on [AppPools.bg] right in App.onCreate so MainActivity's
+     * first [last] call returns from RAM in <5ms instead of blocking on disk + JSON parse.
+     */
+    fun preloadLast(pid: String) {
+        val task = FutureTask<Snapshot?> { readLast(pid) }
+        preloadedLast = pid to task
+        AppPools.bg.execute(task)
+    }
 
     /** Lưu lần dựng vừa xong của người xem pid (một tệp nhỏ: các hàng, phim có tập mới, menu). */
     fun saveLast(pid: String, s: Snapshot) {
         if (s.fromCache || s.empty) return
+        preloadedLast?.let { if (it.first == pid) preloadedLast = null }
         val o = JSONObject().put("at", System.currentTimeMillis())
             .put("rows", JSONArray(s.rows.map { r ->
                 JSONObject().put("id", r.id).put("t", r.title).put("m", r.more ?: "").put("s", r.slot)
@@ -685,6 +700,15 @@ object HomeFeed {
 
     /** Trang chủ lần trước của người xem pid (dưới 24 giờ); null nếu chưa có. */
     fun last(pid: String): Snapshot? {
+        val pre = preloadedLast
+        if (pre != null && pre.first == pid) {
+            preloadedLast = null
+            return runCatching { pre.second.get() }.getOrNull()
+        }
+        return readLast(pid)
+    }
+
+    private fun readLast(pid: String): Snapshot? {
         val o = runCatching { JSONObject(Feed.readText(lastKey(pid)) ?: return null) }.getOrNull() ?: return null
         val at = o.optLong("at")
         if (System.currentTimeMillis() - at > Feed.CACHE_MAX) return null
@@ -759,10 +783,19 @@ object HomeFeed {
      * Tải mọi phần rồi dựng trang (luồng nền). Lượt đầu chưa biết thể loại phim đã xem: tra xong thì lập lại kế hoạch và tải
      * thêm các hàng gợi ý.
      */
-    fun load(plan: Plan): Snapshot {
+    fun load(plan: Plan): Snapshot = loadProgressive(plan, null)
+
+    /** Same as [load], optionally emitting progressive snapshots via [onProgress] as fast API sources complete. */
+    fun loadProgressive(plan: Plan, onProgress: ((Snapshot) -> Unit)?): Snapshot {
         val started = System.currentTimeMillis()
         var p = plan
-        var results = p.parts.zip(Feed.load(p.parts.map { it.req }))
+        val progressCb: ((List<Feed.Result>) -> Unit)? = onProgress?.let { cb ->
+            { partial ->
+                val snap = build(p, p.parts.zip(partial), fromCache = false, startedAt = started)
+                if (!snap.empty) cb(snap)
+            }
+        }
+        var results = p.parts.zip(Feed.load(p.parts.map { it.req }, progressCb))
         if (p.parts.any { it.role == Role.TAGS }) {
             val again = plan(tagsKnownOnly = true)
             val have = results.map { it.first.req.key }.toSet()
@@ -839,7 +872,7 @@ object HomeFeed {
         val histName = HashMap<String, HistoryItem>()
         for (h in ctx.history) {
             histUrl.putIfAbsent(h.filmUrl, h)
-            KkPhim.names(JSONObject().put("name", h.title)).forEach { histName.putIfAbsent(it, h) }
+            KkPhim.namesOf(h.title).forEach { histName.putIfAbsent(it, h) }
         }
         val historyMemo = java.util.IdentityHashMap<FeedFilm, Any>()
         fun historyOf(f: FeedFilm): HistoryItem? = historyMemo.getOrPut(f) {
@@ -920,7 +953,7 @@ object HomeFeed {
         // Giống «phim vừa xem»: xếp theo số thể loại chung
         val simTags = plan.similarTags
         byRole[Role.SIMILAR]?.forEach { (p, r) ->
-            val me = plan.similar?.let { s -> KkPhim.names(JSONObject().put("name", s.title)) }.orEmpty()
+            val me = plan.similar?.let { s -> KkPhim.namesOf(s.title) }.orEmpty()
             val list = films(p, r).filterNot { watched(it) || it.matches(me) }
                 .sortedWith(compareByDescending<FeedFilm> { f -> f.tags?.genres?.count { it in simTags?.genres.orEmpty() } ?: 0 }.thenByDescending { it.updated })
             add("similar", p.id, p.title!!, list, p.more, claim = true, min = 4)
@@ -989,42 +1022,56 @@ object FilmTags {
     private const val MAX = 400
     private const val MISS_RETRY = 3 * 86_400_000L
 
-    /** Bản đọc sẵn trong bộ nhớ (đọc JSON mỗi lần tra thì TV yếu chậm); ghi thì cập nhật cả hai. */
-    private var mem: JSONObject? = null
+    private class Entry(val tags: Tags?, val stamp: Long, val isMiss: Boolean)
+
+    /** Parsed in-memory cache; mutates directly without full JSONObject(store().toString()) round-trips. */
+    private var mem: HashMap<String, Entry>? = null
     private var memOf: String? = null
 
     @Synchronized
-    private fun store(): JSONObject {
+    private fun store(): HashMap<String, Entry> {
         val raw = Prefs.filmTags
         if (raw != memOf || mem == null) {
-            mem = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+            val map = HashMap<String, Entry>()
+            val o = runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+            for (k in o.keys()) {
+                val e = o.optJSONObject(k) ?: continue
+                if (e.has("miss")) {
+                    map[k] = Entry(null, e.optLong("miss"), isMiss = true)
+                } else {
+                    map[k] = Entry(Tags.of(e), e.optLong("at"), isMiss = false)
+                }
+            }
+            mem = map
             memOf = raw
         }
         return mem!!
     }
 
     @Synchronized
-    fun of(title: String): Tags? = store().optJSONObject(KkPhim.norm(title))?.takeIf { !it.has("miss") }?.let(Tags::of)
+    fun of(title: String): Tags? = store()[KkPhim.norm(title)]?.takeIf { !it.isMiss }?.tags
 
     @Synchronized
     fun needsLookup(title: String): Boolean {
-        val e = store().optJSONObject(KkPhim.norm(title)) ?: return true
-        return e.has("miss") && System.currentTimeMillis() - e.optLong("miss") > MISS_RETRY
+        val e = store()[KkPhim.norm(title)] ?: return true
+        return e.isMiss && System.currentTimeMillis() - e.stamp > MISS_RETRY
     }
 
     @Synchronized
     fun remember(key: String, tags: Tags?) {
         if (key.isEmpty()) return
-        val s = JSONObject(store().toString())
-        s.put(key, tags?.json()?.put("at", System.currentTimeMillis()) ?: JSONObject().put("miss", System.currentTimeMillis()))
-        val keys = s.keys().asSequence().toList()
-        if (keys.size > MAX) {
-            keys.sortedBy { k -> s.optJSONObject(k)?.let { it.optLong("at", it.optLong("miss")) } ?: 0 }
-                .take(keys.size - MAX).forEach { s.remove(it) }
+        val map = store()
+        val now = System.currentTimeMillis()
+        map[key] = if (tags != null) Entry(tags, now, isMiss = false) else Entry(null, now, isMiss = true)
+        if (map.size > MAX) {
+            map.entries.sortedBy { it.value.stamp }.take(map.size - MAX).forEach { map.remove(it.key) }
         }
-        val raw = s.toString()
+        val out = JSONObject()
+        for ((k, v) in map) {
+            out.put(k, if (v.isMiss || v.tags == null) JSONObject().put("miss", v.stamp) else v.tags.json().put("at", v.stamp))
+        }
+        val raw = out.toString()
         Prefs.filmTags = raw
-        mem = s
         memOf = raw
     }
 
@@ -1034,7 +1081,7 @@ object FilmTags {
         val data = JSONObject(Http.get(q, mapOf("Accept" to "application/json")).body).optJSONObject("data")
         val a = data?.optJSONArray("items") ?: JSONArray()
         val items = (0 until a.length()).mapNotNull { a.optJSONObject(it) }
-        val hit = KkPhim.choose(items, KkPhim.names(JSONObject().put("name", title)))
+        val hit = KkPhim.choose(items, KkPhim.namesOf(title))
         remember(KkPhim.norm(title), hit?.let(Tags::fromKk))
     }
 }

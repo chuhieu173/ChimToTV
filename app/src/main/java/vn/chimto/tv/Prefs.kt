@@ -64,20 +64,89 @@ object Prefs {
      * phimmoir.fun → phimmois.fun: 11/2026.
      */
     internal val MOVED_HOSTS = mapOf("phimmoir.fun" to "phimmois.fun")
+    private const val MOVED_HOSTS_VERSION = 1
     private const val MAX_HISTORY = 60
     private const val MAX_POSITIONS = 400
 
     private lateinit var sp: SharedPreferences
+
+    /** Guards lazy cache loads and write-through mutations; UI reads hit @Volatile immutable snapshots. */
+    private val cacheLock = Any()
+
+    private class ProfileCache(val id: String) {
+        @Volatile var history: List<HistoryItem>? = null
+        @Volatile var historyByFilm: Map<String, HistoryItem>? = null
+        @Volatile var follows: List<Follow>? = null
+        @Volatile var followByFilm: Map<String, Follow>? = null
+        var positions: LinkedHashMap<String, Int>? = null
+        @Volatile var positionsSnapshot: Map<String, Int>? = null
+        @Volatile var watchedEpisodes: Set<String>? = null
+        var posFilms: HashMap<String, String>? = null
+        @Volatile var watchedCounts: Map<String, Int>? = null
+        var posTimes: HashMap<String, Long>? = null
+        var seenEps: LinkedHashMap<String, Double>? = null
+        @Volatile var seenEpsSnapshot: Map<String, Double>? = null
+        @Volatile var homeRows: List<String>? = null
+        @Volatile var homeCustom: List<CustomRow>? = null
+        @Volatile var homeSrcOff: Set<String>? = null
+        @Volatile var watchLangs: List<String>? = null
+        @Volatile var watchProgress: Pair<Long, Map<String, Int>>? = null
+    }
+
+    @Volatile private var profilesCache: List<Profile>? = null
+    @Volatile private var profileByIdCache: Map<String, Profile>? = null
+    @Volatile private var sitesCache: List<String>? = null
+    @Volatile private var playStatsCache: JSONObject? = null
+    @Volatile private var level2HostsCache: Map<String, Long>? = null
+    private var subDelayMap: LinkedHashMap<String, Double>? = null
+    @Volatile private var subDelaySnapshot: Map<String, Double>? = null
+    @Volatile private var profileCache: ProfileCache? = null
+
+    /** Monotonic version incremented whenever history / positions / privatePositions / active profile change. */
+    @Volatile var watchProgressVersion: Long = 0L
+        private set
+
+    /** Monotonic version incremented whenever sites or baseUrl change (used by AppProxy.siteHosts cache). */
+    @Volatile var sitesVersion: Long = 0L
+        private set
+
+    private fun clearAllCaches() {
+        synchronized(cacheLock) {
+            profilesCache = null
+            profileByIdCache = null
+            sitesCache = null
+            playStatsCache = null
+            level2HostsCache = null
+            subDelayMap = null
+            subDelaySnapshot = null
+            profileCache = null
+            privatePositions.clear()
+            proxyPassCache = null
+            ssKeyCache = null
+            watchProgressVersion++
+            sitesVersion++
+        }
+    }
+
+    private fun currentProfileCache(): ProfileCache {
+        val curPid = pid
+        profileCache?.let { if (it.id == curPid) return it }
+        return synchronized(cacheLock) {
+            val nowPid = pid
+            profileCache?.takeIf { it.id == nowPid } ?: ProfileCache(nowPid).also { profileCache = it }
+        }
+    }
 
     fun init(context: Context) = init(context.getSharedPreferences("chimto", Context.MODE_PRIVATE))
 
     /** Test JVM truyền SharedPreferences giả. */
     internal fun init(prefs: SharedPreferences) {
         sp = prefs
+        clearAllCaches()
         migrateMovedHosts()
-        privatePositions.clear()
         pid = sp.getString("profile", "") ?: ""
         if (profiles.none { it.id == pid }) pid = profiles.first().id
+        profileCache = ProfileCache(pid)
         for (url in ADDED_SITES) {
             val key = "preset_added@$url"
             if (sp.getBoolean(key, false)) continue
@@ -91,27 +160,29 @@ object Prefs {
      * xem, lịch sử, Xem tiếp, phim theo dõi, chỗ đang xem, server ưu tiên, điểm server… Khoá mới đã có thì giữ khoá mới.
      */
     private fun migrateMovedHosts() {
+        if (sp.getInt("moved_hosts_v", 0) >= MOVED_HOSTS_VERSION) return
         val all = sp.all
         fun moved(s: String) = MOVED_HOSTS.keys.any { it in s }
-        if (all.none { (k, v) -> moved(k) || (v is String && moved(v)) }) return
-        fun rename(s: String) = MOVED_HOSTS.entries.fold(s) { acc, (old, new) -> acc.replace(old, new) }
         val e = sp.edit()
-        for ((k, v) in all) {
-            if (!moved(k) && !(v is String && moved(v))) continue
-            val nk = rename(k)
-            if (nk != k) {
-                e.remove(k)
-                if (all.containsKey(nk)) continue
-            }
-            when (v) {
-                is String -> e.putString(nk, rename(v))
-                is Boolean -> e.putBoolean(nk, v)
-                is Int -> e.putInt(nk, v)
-                is Long -> e.putLong(nk, v)
-                is Float -> e.putFloat(nk, v)
+        if (all.any { (k, v) -> moved(k) || (v is String && moved(v)) }) {
+            fun rename(s: String) = MOVED_HOSTS.entries.fold(s) { acc, (old, new) -> acc.replace(old, new) }
+            for ((k, v) in all) {
+                if (!moved(k) && !(v is String && moved(v))) continue
+                val nk = rename(k)
+                if (nk != k) {
+                    e.remove(k)
+                    if (all.containsKey(nk)) continue
+                }
+                when (v) {
+                    is String -> e.putString(nk, rename(v))
+                    is Boolean -> e.putBoolean(nk, v)
+                    is Int -> e.putInt(nk, v)
+                    is Long -> e.putLong(nk, v)
+                    is Float -> e.putFloat(nk, v)
+                }
             }
         }
-        e.apply()
+        e.putInt("moved_hosts_v", MOVED_HOSTS_VERSION).apply()
     }
 
     /** Trang tự chuyển sang tên miền mới: thay tên cũ trong danh sách (giữ chỗ), rồi dùng tên mới. */
@@ -143,11 +214,20 @@ object Prefs {
 
     /** Trang (tên miền gốc) đã tự lên Vượt chặn Mức 2 → lúc ghi nhận (Level2Memo); dùng chung cả nhà. */
     var level2Hosts: Map<String, Long>
-        get() = runCatching {
-            val o = JSONObject(sp.getString("unblock_l2", null) ?: "{}")
-            o.keys().asSequence().associateWith { o.getLong(it) }
-        }.getOrDefault(emptyMap())
-        set(value) = sp.edit().putString("unblock_l2", JSONObject(value as Map<*, *>).toString()).apply()
+        get() {
+            level2HostsCache?.let { return it }
+            return synchronized(cacheLock) {
+                level2HostsCache ?: runCatching {
+                    val o = JSONObject(sp.getString("unblock_l2", null) ?: "{}")
+                    o.keys().asSequence().associateWith { o.getLong(it) }
+                }.getOrDefault(emptyMap()).also { level2HostsCache = it }
+            }
+        }
+        set(value) {
+            val copy = HashMap(value)
+            synchronized(cacheLock) { level2HostsCache = copy }
+            sp.edit().putString("unblock_l2", JSONObject(copy as Map<*, *>).toString()).apply()
+        }
 
     // ---- Người xem (hồ sơ) ----
 
@@ -204,35 +284,58 @@ object Prefs {
 
     val profiles: List<Profile>
         get() {
-            val list = try {
-                val a = JSONArray(sp.getString("profiles", null) ?: "[]")
-                List(a.length()) { i ->
-                    val o = a.getJSONObject(i)
-                    Profile(o.getString("id"), o.getString("name"), o.optInt("color"), o.optString("pin").ifEmpty { null })
+            profilesCache?.let { return it }
+            return synchronized(cacheLock) {
+                profilesCache ?: run {
+                    val list = try {
+                        val a = JSONArray(sp.getString("profiles", null) ?: "[]")
+                        List(a.length()) { i ->
+                            val o = a.getJSONObject(i)
+                            Profile(o.getString("id"), o.getString("name"), o.optInt("color"), o.optString("pin").ifEmpty { null })
+                        }
+                    } catch (e: Exception) {
+                        emptyList()
+                    }
+                    val resolved = list.ifEmpty { listOf(Profile("", FIRST_PROFILE_NAME, 0)) }
+                    profilesCache = resolved
+                    profileByIdCache = resolved.associateBy { it.id }
+                    resolved
                 }
-            } catch (e: Exception) {
-                emptyList()
             }
-            return list.ifEmpty { listOf(Profile("", FIRST_PROFILE_NAME, 0)) }
         }
 
     private fun saveProfiles(list: List<Profile>) {
+        val copy = list.toList()
+        synchronized(cacheLock) {
+            val resolved = copy.ifEmpty { listOf(Profile("", FIRST_PROFILE_NAME, 0)) }
+            profilesCache = resolved
+            profileByIdCache = resolved.associateBy { it.id }
+        }
         val a = JSONArray()
-        list.forEach {
+        copy.forEach {
             a.put(JSONObject().put("id", it.id).put("name", it.name).put("color", it.color).put("pin", it.pin ?: ""))
         }
         sp.edit().putString("profiles", a.toString()).apply()
     }
 
     /** Người xem đang dùng. */
-    val profile: Profile get() = profiles.let { list -> list.firstOrNull { it.id == pid } ?: list.first() }
+    val profile: Profile
+        get() {
+            val list = profiles
+            return profileByIdCache?.get(pid) ?: list.firstOrNull { it.id == pid } ?: list.first()
+        }
 
     val profileId: String get() = pid
 
     fun switchProfile(id: String) {
         if (profiles.none { it.id == id }) return
-        pid = id
-        privatePositions.clear()
+        synchronized(cacheLock) {
+            pid = id
+            privatePositions.clear()
+            profileCache = ProfileCache(id)
+            watchProgressVersion++
+            sitesVersion++
+        }
         sp.edit().putString("profile", id).apply()
     }
 
@@ -358,15 +461,21 @@ object Prefs {
         get() = sp.getString(k("base_url"), null) ?: sp.getString("base_url", null) ?: DEFAULT_BASE
         set(value) {
             sp.edit().putString(k("base_url"), value).apply()
+            sitesVersion++
             if (value !in sites) sites = sites + value
         }
 
     /** Danh sách trang phim để chọn nhanh (mặc định: các trang mẫu; bản 1.x cũ lưu ở "recent_urls"). */
     var sites: List<String>
         get() {
-            val s = sp.getString("sites", null) ?: sp.getString("recent_urls", null)
-            val saved = s?.let { j -> JSONArray(j).let { a -> List(a.length()) { a.getString(it) } } }.orEmpty()
-            return if (sp.contains("sites")) saved.distinct() else (PRESET_SITES + saved).distinct()
+            sitesCache?.let { return it }
+            return synchronized(cacheLock) {
+                sitesCache ?: run {
+                    val s = sp.getString("sites", null) ?: sp.getString("recent_urls", null)
+                    val saved = s?.let { j -> JSONArray(j).let { a -> List(a.length()) { a.getString(it) } } }.orEmpty()
+                    (if (sp.contains("sites")) saved.distinct() else (PRESET_SITES + saved).distinct()).also { sitesCache = it }
+                }
+            }
         }
         set(value) {
             // Đồng bộ trong nhà: ghi lúc thêm / bỏ từng trang
@@ -377,6 +486,10 @@ object Prefs {
             val del = stamps("sites_del")
             list.filter { it !in old }.forEach { add[it] = now }
             old.filter { it !in list }.forEach { del[it] = now }
+            synchronized(cacheLock) {
+                sitesCache = list
+                sitesVersion++
+            }
             sp.edit().putString("sites", JSONArray(list).toString())
                 .putString("sites_add", stampsJson(add)).putString("sites_del", stampsJson(del)).apply()
         }
@@ -433,12 +546,20 @@ object Prefs {
 
     /** Điểm các lần xem theo trang + server (xem PlayStats). */
     var playStats: JSONObject
-        get() = try {
-            JSONObject(sp.getString("play_stats", "{}") ?: "{}")
-        } catch (e: Exception) {
-            JSONObject()
+        get() {
+            playStatsCache?.let { return it }
+            return synchronized(cacheLock) {
+                playStatsCache ?: try {
+                    JSONObject(sp.getString("play_stats", "{}") ?: "{}")
+                } catch (e: Exception) {
+                    JSONObject()
+                }.also { playStatsCache = it }
+            }
         }
-        set(value) = sp.edit().putString("play_stats", value.toString()).apply()
+        set(value) {
+            synchronized(cacheLock) { playStatsCache = value }
+            sp.edit().putString("play_stats", value.toString()).apply()
+        }
 
     /** User-Agent rút gọn dựng từ WebView của máy (xem Privacy), để Http.kt có ngay lúc mở app. */
     var userAgent: String?
@@ -605,23 +726,45 @@ object Prefs {
 
     // ---- Lịch sử xem ----
 
-    val history: List<HistoryItem>
-        get() {
-            val a = JSONArray(sp.getString(k("history"), "[]"))
-            return List(a.length()) { i ->
-                val o = a.getJSONObject(i)
-                HistoryItem(
-                    o.getString("film"), o.getString("title"), o.optString("poster").ifEmpty { null },
-                    o.getString("ep"), o.getString("epUrl"), o.getLong("time"),
-                )
+    private fun loadHistory(pc: ProfileCache): List<HistoryItem> {
+        pc.history?.let { return it }
+        return synchronized(cacheLock) {
+            pc.history ?: run {
+                val a = JSONArray(sp.getString(pk(pc.id, "history"), "[]"))
+                val list = List(a.length()) { i ->
+                    val o = a.getJSONObject(i)
+                    HistoryItem(
+                        o.getString("film"), o.getString("title"), o.optString("poster").ifEmpty { null },
+                        o.getString("ep"), o.getString("epUrl"), o.getLong("time"),
+                    )
+                }
+                pc.historyByFilm = list.associateBy { it.filmUrl }
+                pc.history = list
+                list
             }
         }
+    }
 
-    fun historyFor(filmUrl: String): HistoryItem? = history.firstOrNull { it.filmUrl == filmUrl }
+    val history: List<HistoryItem>
+        get() = loadHistory(currentProfileCache())
+
+    fun historyFor(filmUrl: String): HistoryItem? {
+        val pc = currentProfileCache()
+        loadHistory(pc)
+        return pc.historyByFilm?.get(filmUrl)
+    }
 
     fun addHistory(item: HistoryItem) {
-        val list = listOf(item) + history.filter { it.filmUrl != item.filmUrl }
-        sp.edit().putString(k("history"), historyJson(list.take(MAX_HISTORY))).apply()
+        val pc = currentProfileCache()
+        val list = synchronized(cacheLock) {
+            val cur = loadHistory(pc)
+            val updated = (listOf(item) + cur.filter { it.filmUrl != item.filmUrl }).take(MAX_HISTORY)
+            pc.history = updated
+            pc.historyByFilm = updated.associateBy { it.filmUrl }
+            watchProgressVersion++
+            updated
+        }
+        sp.edit().putString(pk(pc.id, "history"), historyJson(list)).apply()
     }
 
     private fun historyJson(list: List<HistoryItem>): String {
@@ -637,65 +780,117 @@ object Prefs {
 
     /** Xoá lịch sử xem + chỗ đang xem của người xem đang dùng. */
     fun clearHistory() {
-        val del = stamps(k("hist_del"))
+        val pc = currentProfileCache()
+        val del = stamps(pk(pc.id, "hist_del"))
         val now = System.currentTimeMillis()
-        val films = posFilms()
-        (history.map { it.filmUrl } + films.keys().asSequence().map { films.optString(it) }).filter { it.isNotEmpty() }
-            .forEach { del[it] = now }
-        privatePositions.clear()
-        sp.edit().remove(k("history")).remove(k("positions")).remove(k("pos_film")).remove(k("pos_time"))
-            .putString(k("hist_del"), stampsJson(del)).apply()
+        synchronized(cacheLock) {
+            val hist = loadHistory(pc)
+            val films = loadPosFilms(pc)
+            (hist.map { it.filmUrl } + films.values).filter { it.isNotEmpty() }.forEach { del[it] = now }
+            privatePositions.clear()
+            pc.history = emptyList()
+            pc.historyByFilm = emptyMap()
+            pc.positions = LinkedHashMap()
+            pc.positionsSnapshot = emptyMap()
+            pc.watchedEpisodes = emptySet()
+            pc.posFilms = HashMap()
+            pc.watchedCounts = emptyMap()
+            pc.posTimes = HashMap()
+            watchProgressVersion++
+        }
+        sp.edit().remove(pk(pc.id, "history")).remove(pk(pc.id, "positions")).remove(pk(pc.id, "pos_film")).remove(pk(pc.id, "pos_time"))
+            .putString(pk(pc.id, "hist_del"), stampsJson(del)).apply()
     }
 
     /** Xoá một phim khỏi lịch sử, kèm chỗ đang xem / đánh dấu đã xem của các tập phim đó. */
     fun removeHistory(filmUrl: String) {
-        val item = historyFor(filmUrl)
-        val o = positions()
-        val films = posFilms()
-        // Vị trí lưu trước 1.8.2 không ghi phim → chỉ biết tập cuối trong lịch sử
-        val eps = films.keys().asSequence().filter { films.optString(it) == filmUrl }.toList() + listOfNotNull(item?.epUrl)
-        val times = posTimes()
-        eps.forEach {
-            o.remove(it)
-            films.remove(it)
-            times.remove(it)
-            privatePositions.remove(it)
-        }
-        val del = stamps(k("hist_del"))
+        val pc = currentProfileCache()
+        val del = stamps(pk(pc.id, "hist_del"))
         del[filmUrl] = System.currentTimeMillis()
-        sp.edit().putString(k("history"), historyJson(history.filter { it.filmUrl != filmUrl }))
-            .putString(k("positions"), o.toString())
-            .putString(k("pos_film"), films.toString())
-            .putString(k("pos_time"), times.toString())
-            .putString(k("hist_del"), stampsJson(del)).apply()
+        val (newHist, posJson, filmsJson, timesJson) = synchronized(cacheLock) {
+            val cur = loadHistory(pc)
+            val item = pc.historyByFilm?.get(filmUrl)
+            val pos = loadPositions(pc)
+            val films = loadPosFilms(pc)
+            val times = loadPosTimes(pc)
+            // Vị trí lưu trước 1.8.2 không ghi phim → chỉ biết tập cuối trong lịch sử
+            val eps = films.entries.filter { it.value == filmUrl }.map { it.key } + listOfNotNull(item?.epUrl)
+            eps.forEach {
+                pos.remove(it)
+                films.remove(it)
+                times.remove(it)
+                privatePositions.remove(it)
+            }
+            val updatedHist = cur.filter { it.filmUrl != filmUrl }
+            pc.history = updatedHist
+            pc.historyByFilm = updatedHist.associateBy { it.filmUrl }
+            pc.positionsSnapshot = HashMap(pos)
+            pc.watchedEpisodes = HashSet(pos.keys)
+            pc.watchedCounts = buildWatchedCounts(films)
+            watchProgressVersion++
+            Quad(updatedHist, mapToJson(pos), mapToJson(films), mapToJson(times))
+        }
+        sp.edit().putString(pk(pc.id, "history"), historyJson(newHist))
+            .putString(pk(pc.id, "positions"), posJson)
+            .putString(pk(pc.id, "pos_film"), filmsJson)
+            .putString(pk(pc.id, "pos_time"), timesJson)
+            .putString(pk(pc.id, "hist_del"), stampsJson(del)).apply()
+    }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    private fun mapToJson(m: Map<String, *>): String {
+        val o = JSONObject()
+        for ((k, v) in m) o.put(k, v)
+        return o.toString()
     }
 
     // ---- Phim theo dõi ----
 
-    val follows: List<Follow>
-        get() {
-            val a = JSONArray(sp.getString(k("follows"), "[]"))
-            return List(a.length()) { i ->
-                val o = a.getJSONObject(i)
-                Follow(
-                    o.getString("film"), o.getString("title"), o.optString("poster").ifEmpty { null },
-                    o.optInt("count"), o.optString("latest"), o.optInt("seen"), o.optLong("t"),
-                )
+    private fun loadFollows(pc: ProfileCache): List<Follow> {
+        pc.follows?.let { return it }
+        return synchronized(cacheLock) {
+            pc.follows ?: run {
+                val a = JSONArray(sp.getString(pk(pc.id, "follows"), "[]"))
+                val list = List(a.length()) { i ->
+                    val o = a.getJSONObject(i)
+                    Follow(
+                        o.getString("film"), o.getString("title"), o.optString("poster").ifEmpty { null },
+                        o.optInt("count"), o.optString("latest"), o.optInt("seen"), o.optLong("t"),
+                    )
+                }
+                pc.followByFilm = list.associateBy { it.filmUrl }
+                pc.follows = list
+                list
             }
         }
+    }
+
+    val follows: List<Follow>
+        get() = loadFollows(currentProfileCache())
 
     private fun saveFollows(list: List<Follow>) {
+        val pc = currentProfileCache()
+        val copy = list.toList()
+        synchronized(cacheLock) {
+            pc.follows = copy
+            pc.followByFilm = copy.associateBy { it.filmUrl }
+        }
         val a = JSONArray()
-        list.forEach {
+        copy.forEach {
             a.put(
                 JSONObject().put("film", it.filmUrl).put("title", it.title).put("poster", it.poster ?: "")
                     .put("count", it.count).put("latest", it.latest).put("seen", it.seen).put("t", it.t)
             )
         }
-        sp.edit().putString(k("follows"), a.toString()).apply()
+        sp.edit().putString(pk(pc.id, "follows"), a.toString()).apply()
     }
 
-    fun followOf(filmUrl: String): Follow? = follows.firstOrNull { it.filmUrl == filmUrl }
+    fun followOf(filmUrl: String): Follow? {
+        val pc = currentProfileCache()
+        loadFollows(pc)
+        return pc.followByFilm?.get(filmUrl)
+    }
 
     fun follow(d: FilmDetail) {
         val n = d.episodeCount
@@ -747,24 +942,48 @@ object Prefs {
 
     /** Ghi ngôn ngữ của bản vừa mở ("vs" / "tm" / "lt" — PlayStats.lang), giữ 40 lần gần nhất. */
     fun recordWatchLang(lang: String) {
-        val a = runCatching { JSONArray(sp.getString(k("watch_langs"), "[]")) }.getOrDefault(JSONArray())
-        val list = (0 until a.length()).map { a.optString(it) } + lang
-        sp.edit().putString(k("watch_langs"), JSONArray(list.takeLast(40)).toString()).apply()
+        val pc = currentProfileCache()
+        val updated = synchronized(cacheLock) {
+            val cur = watchLangs
+            (cur + lang).takeLast(40).also { pc.watchLangs = it }
+        }
+        sp.edit().putString(pk(pc.id, "watch_langs"), JSONArray(updated).toString()).apply()
     }
 
     /** Ngôn ngữ các bản đã mở gần đây (cũ trước). */
     val watchLangs: List<String>
-        get() = runCatching { JSONArray(sp.getString(k("watch_langs"), "[]")) }.getOrDefault(JSONArray())
-            .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() } }
+        get() {
+            val pc = currentProfileCache()
+            pc.watchLangs?.let { return it }
+            return synchronized(cacheLock) {
+                pc.watchLangs ?: runCatching { JSONArray(sp.getString(pk(pc.id, "watch_langs"), "[]")) }
+                    .getOrDefault(JSONArray())
+                    .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() } }
+                    .also { pc.watchLangs = it }
+            }
+        }
 
     /**
      * Các hàng trang chủ theo thứ tự người xem chọn (Cài đặt → Trang chủ → Các hàng): "id" = bật, "-id" = tắt; rỗng = mặc
      * định. Đọc qua HomeFeed.rowPrefs (ghép với các hàng mặc định — hàng mới ở bản sau tự có).
      */
     var homeRows: List<String>
-        get() = runCatching { JSONArray(sp.getString(k("home_rows"), "[]")) }.getOrDefault(JSONArray())
-            .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() } }
-        set(value) = sp.edit().putString(k("home_rows"), JSONArray(value).toString()).apply()
+        get() {
+            val pc = currentProfileCache()
+            pc.homeRows?.let { return it }
+            return synchronized(cacheLock) {
+                pc.homeRows ?: runCatching { JSONArray(sp.getString(pk(pc.id, "home_rows"), "[]")) }
+                    .getOrDefault(JSONArray())
+                    .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() } }
+                    .also { pc.homeRows = it }
+            }
+        }
+        set(value) {
+            val pc = currentProfileCache()
+            val copy = value.filter { it.isNotEmpty() }
+            synchronized(cacheLock) { pc.homeRows = copy }
+            sp.edit().putString(pk(pc.id, "home_rows"), JSONArray(copy).toString()).apply()
+        }
 
     /**
      * Hàng tự thêm của người xem (Cài đặt → Trang chủ → Các hàng → «＋ Thêm hàng»): chủ đề có sẵn (HomeFeed.TOPICS) hoặc loại
@@ -772,21 +991,50 @@ object Prefs {
      */
     var homeCustom: List<CustomRow>
         get() {
-            val raw = sp.getString(k("home_custom"), null)
-                ?: return legacyTopics().map { CustomRow("t-$it", topic = it) }
-            val a = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
-            return (0 until a.length()).mapNotNull { i -> a.optJSONObject(i)?.let(CustomRow::of) }
+            val pc = currentProfileCache()
+            pc.homeCustom?.let { return it }
+            return synchronized(cacheLock) {
+                pc.homeCustom ?: run {
+                    val raw = sp.getString(pk(pc.id, "home_custom"), null)
+                    val list = if (raw == null) {
+                        legacyTopics(pc.id).map { CustomRow("t-$it", topic = it) }
+                    } else {
+                        val a = runCatching { JSONArray(raw) }.getOrDefault(JSONArray())
+                        (0 until a.length()).mapNotNull { i -> a.optJSONObject(i)?.let(CustomRow::of) }
+                    }
+                    pc.homeCustom = list
+                    list
+                }
+            }
         }
-        set(value) = sp.edit().putString(k("home_custom"), JSONArray(value.map { it.json() }).toString()).apply()
+        set(value) {
+            val pc = currentProfileCache()
+            val copy = value.toList()
+            synchronized(cacheLock) { pc.homeCustom = copy }
+            sp.edit().putString(pk(pc.id, "home_custom"), JSONArray(copy.map { it.json() }).toString()).apply()
+        }
 
     /** Nguồn trang chủ tổng hợp người xem đã tắt (id trong HomeFeed.SOURCES: kk, nc, vs, k20, web); rỗng = dùng mọi nguồn. */
     var homeSrcOff: Set<String>
-        get() = runCatching { JSONArray(sp.getString(k("home_src_off"), "[]")) }.getOrDefault(JSONArray())
-            .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() }.toSet() }
-        set(value) = sp.edit().putString(k("home_src_off"), JSONArray(value.sorted()).toString()).apply()
+        get() {
+            val pc = currentProfileCache()
+            pc.homeSrcOff?.let { return it }
+            return synchronized(cacheLock) {
+                pc.homeSrcOff ?: runCatching { JSONArray(sp.getString(pk(pc.id, "home_src_off"), "[]")) }
+                    .getOrDefault(JSONArray())
+                    .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() }.toSet() }
+                    .also { pc.homeSrcOff = it }
+            }
+        }
+        set(value) {
+            val pc = currentProfileCache()
+            val copy = value.filter { it.isNotEmpty() }.toSet()
+            synchronized(cacheLock) { pc.homeSrcOff = copy }
+            sp.edit().putString(pk(pc.id, "home_src_off"), JSONArray(copy.sorted()).toString()).apply()
+        }
 
-    private fun legacyTopics(): List<String> =
-        runCatching { JSONArray(sp.getString(k("home_topics"), "[]")) }.getOrDefault(JSONArray())
+    private fun legacyTopics(id: String = pid): List<String> =
+        runCatching { JSONArray(sp.getString(pk(id, "home_topics"), "[]")) }.getOrDefault(JSONArray())
             .let { a -> (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() } }
 
     /** Chủ đề người xem đã chọn (id trong HomeFeed.TOPICS) — các hàng tự thêm loại «chủ đề». */
@@ -803,29 +1051,70 @@ object Prefs {
      * Tập mới nhất người xem đã thấy của từng phim (khoá = tên đã chuẩn hoá — chung mọi nguồn), ghi khi mở trang phim /
      * mở tập: trang chủ chỉ báo «tập mới» khi có tập sau số này.
      */
-    fun seenEp(key: String): Double? =
-        runCatching { JSONObject(sp.getString(k("seen_eps"), "{}") ?: "{}") }.getOrNull()?.optDouble(key)?.takeIf { !it.isNaN() }
+    private fun loadSeenEps(pc: ProfileCache): LinkedHashMap<String, Double> {
+        pc.seenEps?.let { return it }
+        val o = runCatching { JSONObject(sp.getString(pk(pc.id, "seen_eps"), "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val map = LinkedHashMap<String, Double>(o.length() * 2 + 4)
+        for (k in o.keys()) {
+            val v = o.optDouble(k)
+            if (!v.isNaN()) map[k] = v
+        }
+        pc.seenEps = map
+        pc.seenEpsSnapshot = HashMap(map)
+        return map
+    }
+
+    fun seenEp(key: String): Double? {
+        val pc = currentProfileCache()
+        val snap = pc.seenEpsSnapshot ?: synchronized(cacheLock) {
+            loadSeenEps(pc)
+            pc.seenEpsSnapshot!!
+        }
+        return snap[key]
+    }
 
     fun setSeenEp(key: String, ep: Double) {
         if (key.isEmpty()) return
-        val o = runCatching { JSONObject(sp.getString(k("seen_eps"), "{}") ?: "{}") }.getOrDefault(JSONObject())
-        if (o.optDouble(key, -1.0) >= ep) return
-        o.remove(key)
-        o.put(key, ep)
-        // Giữ 300 phim gần nhất (khoá chèn sau cùng là mới nhất)
-        val keys = o.keys().asSequence().toList()
-        if (keys.size > 300) keys.take(keys.size - 300).forEach { o.remove(it) }
-        sp.edit().putString(k("seen_eps"), o.toString()).apply()
+        val pc = currentProfileCache()
+        val json = synchronized(cacheLock) {
+            val map = loadSeenEps(pc)
+            if ((map[key] ?: -1.0) >= ep) return
+            map.remove(key)
+            map[key] = ep
+            // Giữ 300 phim gần nhất (khoá chèn sau cùng là mới nhất)
+            if (map.size > 300) {
+                val it = map.keys.iterator()
+                var drop = map.size - 300
+                while (drop > 0 && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                    drop--
+                }
+            }
+            pc.seenEpsSnapshot = HashMap(map)
+            mapToJson(map)
+        }
+        sp.edit().putString(pk(pc.id, "seen_eps"), json).apply()
     }
 
     /** Số tập đã xem của một phim (theo chỗ đang xem đã lưu) — dùng tính sở thích. */
     fun watchedCount(filmUrl: String): Int = watchedCounts()[filmUrl] ?: 0
 
-    /** Số tập đã xem của mọi phim (đọc một lần — TV yếu đọc JSON chậm). */
+    /** Số tập đã xem của mọi phim (O(1) từ bộ nhớ đệm). */
     fun watchedCounts(): Map<String, Int> {
-        val films = posFilms()
+        val pc = currentProfileCache()
+        pc.watchedCounts?.let { return it }
+        return synchronized(cacheLock) {
+            pc.watchedCounts ?: buildWatchedCounts(loadPosFilms(pc)).also { pc.watchedCounts = it }
+        }
+    }
+
+    private fun buildWatchedCounts(films: Map<String, String>): Map<String, Int> {
+        if (films.isEmpty()) return emptyMap()
         val out = HashMap<String, Int>()
-        for (k in films.keys()) films.optString(k).takeIf { it.isNotEmpty() }?.let { out.merge(it, 1, Int::plus) }
+        for (film in films.values) {
+            if (film.isNotEmpty()) out[film] = (out[film] ?: 0) + 1
+        }
         return out
     }
 
@@ -870,16 +1159,45 @@ object Prefs {
         set(value) = sp.edit().putString(k("sub_lang"), value).apply()
 
     /** Độ lệch phụ đề (giây, + = chữ hiện muộn hơn) đã chỉnh cho từng tập; giữ 100 tập chỉnh gần nhất. */
-    fun subDelay(epUrl: String): Double =
-        runCatching { JSONObject(sp.getString("sub_delay", "{}") ?: "{}").optDouble(epUrl, 0.0) }.getOrDefault(0.0)
+    private fun loadSubDelay(): LinkedHashMap<String, Double> {
+        subDelayMap?.let { return it }
+        val o = runCatching { JSONObject(sp.getString("sub_delay", "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val map = LinkedHashMap<String, Double>(o.length() * 2 + 4)
+        for (k in o.keys()) {
+            val v = o.optDouble(k, 0.0)
+            if (!v.isNaN()) map[k] = v
+        }
+        subDelayMap = map
+        subDelaySnapshot = HashMap(map)
+        return map
+    }
+
+    fun subDelay(epUrl: String): Double {
+        val snap = subDelaySnapshot ?: synchronized(cacheLock) {
+            loadSubDelay()
+            subDelaySnapshot!!
+        }
+        return snap[epUrl] ?: 0.0
+    }
 
     fun setSubDelay(epUrl: String, seconds: Double) {
-        val o = runCatching { JSONObject(sp.getString("sub_delay", "{}") ?: "{}") }.getOrDefault(JSONObject())
-        o.remove(epUrl)
-        if (seconds != 0.0) o.put(epUrl, seconds)
-        val keys = o.keys().asSequence().toList()
-        keys.take((keys.size - 100).coerceAtLeast(0)).forEach { o.remove(it) }
-        sp.edit().putString("sub_delay", o.toString()).apply()
+        val json = synchronized(cacheLock) {
+            val map = loadSubDelay()
+            map.remove(epUrl)
+            if (seconds != 0.0) map[epUrl] = seconds
+            if (map.size > 100) {
+                val it = map.keys.iterator()
+                var drop = map.size - 100
+                while (drop > 0 && it.hasNext()) {
+                    it.next()
+                    it.remove()
+                    drop--
+                }
+            }
+            subDelaySnapshot = HashMap(map)
+            mapToJson(map)
+        }
+        sp.edit().putString("sub_delay", json).apply()
     }
 
     // ---- Riêng tư ----
@@ -901,48 +1219,141 @@ object Prefs {
 
     // ---- Vị trí đang xem từng tập (giây) ----
 
-    private fun positions(): JSONObject = JSONObject(sp.getString(k("positions"), "{}") ?: "{}")
+    private fun loadPositions(pc: ProfileCache): LinkedHashMap<String, Int> {
+        pc.positions?.let { return it }
+        val o = runCatching { JSONObject(sp.getString(pk(pc.id, "positions"), "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val map = LinkedHashMap<String, Int>(o.length() * 2 + 4)
+        for (k in o.keys()) map[k] = o.optInt(k, 0)
+        pc.positions = map
+        pc.positionsSnapshot = HashMap(map)
+        pc.watchedEpisodes = HashSet(map.keys)
+        return map
+    }
+
+    private fun positionsSnapshot(pc: ProfileCache = currentProfileCache()): Map<String, Int> {
+        pc.positionsSnapshot?.let { return it }
+        return synchronized(cacheLock) {
+            loadPositions(pc)
+            pc.positionsSnapshot!!
+        }
+    }
 
     /** Xem riêng: chỗ đang xem chỉ giữ trong bộ nhớ tới khi tắt app (đổi bản / lỡ thoát vẫn xem tiếp được). */
     private val privatePositions = HashMap<String, Int>()
 
-    fun position(epUrl: String): Int = privatePositions[epUrl] ?: positions().optInt(epUrl, 0)
+    fun position(epUrl: String): Int {
+        synchronized(cacheLock) { privatePositions[epUrl] }?.let { return it }
+        return positionsSnapshot()[epUrl] ?: 0
+    }
 
     /** Tập đã xem hết (lưu vị trí 0 khi xem tới ~90 giây cuối). */
-    fun finished(epUrl: String): Boolean =
-        privatePositions[epUrl]?.let { it == 0 } ?: positions().let { it.has(epUrl) && it.optInt(epUrl) == 0 }
+    fun finished(epUrl: String): Boolean {
+        synchronized(cacheLock) { privatePositions[epUrl] }?.let { return it == 0 }
+        val snap = positionsSnapshot()
+        return snap.containsKey(epUrl) && snap[epUrl] == 0
+    }
 
-    fun watchedEpisodes(): Set<String> = positions().keys().asSequence().toHashSet()
+    fun watchedEpisodes(): Set<String> {
+        val pc = currentProfileCache()
+        pc.watchedEpisodes?.let { return it }
+        return synchronized(cacheLock) {
+            loadPositions(pc)
+            pc.watchedEpisodes!!
+        }
+    }
+
+    /** Tiến độ xem (0..100%) cho từng phim trong lịch sử, tính một lần theo [watchProgressVersion] (O(1) cho UI). */
+    fun watchProgressMap(): Map<String, Int> {
+        val ver = watchProgressVersion
+        val pc = currentProfileCache()
+        pc.watchProgress?.let { (v, map) -> if (v == ver) return map }
+        val hist = loadHistory(pc)
+        if (hist.isEmpty()) {
+            val empty = emptyMap<String, Int>()
+            pc.watchProgress = ver to empty
+            return empty
+        }
+        val pos = positionsSnapshot(pc)
+        val priv = synchronized(cacheLock) { if (privatePositions.isEmpty()) emptyMap() else HashMap(privatePositions) }
+        val out = HashMap<String, Int>(hist.size * 2)
+        for (item in hist) {
+            val privSec = priv[item.epUrl]
+            val sec = privSec ?: pos[item.epUrl] ?: 0
+            val fin = if (privSec != null) privSec == 0 else (pos.containsKey(item.epUrl) && pos[item.epUrl] == 0)
+            val pct = when {
+                fin -> 100
+                sec > 0 -> ((sec / 2400f) * 100).toInt().coerceIn(15, 92)
+                else -> 30
+            }
+            out[item.filmUrl] = pct
+        }
+        pc.watchProgress = ver to out
+        return out
+    }
 
     /** Tập → phim (để xoá một phim khỏi lịch sử thì xoá được cả chỗ đang xem các tập của nó). */
-    private fun posFilms(): JSONObject = JSONObject(sp.getString(k("pos_film"), "{}") ?: "{}")
+    private fun loadPosFilms(pc: ProfileCache): HashMap<String, String> {
+        pc.posFilms?.let { return it }
+        val o = runCatching { JSONObject(sp.getString(pk(pc.id, "pos_film"), "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val map = HashMap<String, String>(o.length() * 2 + 4)
+        for (k in o.keys()) map[k] = o.optString(k)
+        pc.posFilms = map
+        return map
+    }
 
     /** Tập → lúc lưu chỗ xem (ms) — đồng bộ trong nhà lấy lần lưu mới hơn. Chỗ xem lưu từ bản cũ không có. */
-    private fun posTimes(): JSONObject = JSONObject(sp.getString(k("pos_time"), "{}") ?: "{}")
+    private fun loadPosTimes(pc: ProfileCache): HashMap<String, Long> {
+        pc.posTimes?.let { return it }
+        val o = runCatching { JSONObject(sp.getString(pk(pc.id, "pos_time"), "{}") ?: "{}") }.getOrDefault(JSONObject())
+        val map = HashMap<String, Long>(o.length() * 2 + 4)
+        for (k in o.keys()) map[k] = o.optLong(k)
+        pc.posTimes = map
+        return map
+    }
 
     fun savePosition(epUrl: String, seconds: Int, filmUrl: String) {
         if (privateMode) {
-            privatePositions[epUrl] = seconds
+            synchronized(cacheLock) {
+                privatePositions[epUrl] = seconds
+                watchProgressVersion++
+            }
             return
         }
-        privatePositions.remove(epUrl)
-        val o = positions()
-        val films = posFilms()
-        val times = posTimes()
-        o.remove(epUrl)
-        o.put(epUrl, seconds) // JSONObject giữ thứ tự chèn → khoá đầu là cũ nhất
-        films.put(epUrl, filmUrl)
-        times.put(epUrl, System.currentTimeMillis())
-        val keys = o.keys().asSequence().toList()
-        if (keys.size > MAX_POSITIONS) {
-            keys.take(keys.size - MAX_POSITIONS).forEach {
-                o.remove(it)
-                films.remove(it)
-                times.remove(it)
+        val pc = currentProfileCache()
+        val (posJson, filmsJson, timesJson) = synchronized(cacheLock) {
+            privatePositions.remove(epUrl)
+            val pos = loadPositions(pc)
+            val films = loadPosFilms(pc)
+            val times = loadPosTimes(pc)
+            val prevFilm = films[epUrl]
+            pos.remove(epUrl)
+            pos[epUrl] = seconds // LinkedHashMap giữ thứ tự chèn → khoá đầu là cũ nhất
+            films[epUrl] = filmUrl
+            times[epUrl] = System.currentTimeMillis()
+            var evicted = false
+            if (pos.size > MAX_POSITIONS) {
+                val it = pos.keys.iterator()
+                var drop = pos.size - MAX_POSITIONS
+                while (drop > 0 && it.hasNext()) {
+                    val old = it.next()
+                    it.remove()
+                    films.remove(old)
+                    times.remove(old)
+                    evicted = true
+                    drop--
+                }
             }
+            pc.positionsSnapshot = HashMap(pos)
+            pc.watchedEpisodes = HashSet(pos.keys)
+            if (evicted || prevFilm != filmUrl || pc.watchedCounts == null) {
+                pc.watchedCounts = buildWatchedCounts(films)
+            }
+            watchProgressVersion++
+            Triple(mapToJson(pos), mapToJson(films), mapToJson(times))
         }
-        sp.edit().putString(k("positions"), o.toString()).putString(k("pos_film"), films.toString())
-            .putString(k("pos_time"), times.toString()).apply()
+        sp.edit().putString(pk(pc.id, "positions"), posJson)
+            .putString(pk(pc.id, "pos_film"), filmsJson)
+            .putString(pk(pc.id, "pos_time"), timesJson).apply()
     }
 
     // ---- Đồng bộ trong nhà (Sync.kt) ----
@@ -1030,6 +1441,10 @@ object Prefs {
             .putString(key("hist_del"), stampsJson(s.histDel))
             .putString(key("follow_del"), stampsJson(s.followDel))
             .commit()
+        synchronized(cacheLock) {
+            if (profileCache?.id == s.id) profileCache = ProfileCache(s.id)
+            watchProgressVersion++
+        }
         return true
     }
 
@@ -1039,8 +1454,13 @@ object Prefs {
     @Synchronized
     fun applySites(s: SyncSites): Boolean {
         if (s == syncSites || s.list.isEmpty()) return false
-        sp.edit().putString("sites", JSONArray(s.list).toString())
+        val list = s.list.distinct()
+        sp.edit().putString("sites", JSONArray(list).toString())
             .putString("sites_add", stampsJson(s.add)).putString("sites_del", stampsJson(s.del)).commit()
+        synchronized(cacheLock) {
+            sitesCache = list
+            sitesVersion++
+        }
         return true
     }
 

@@ -8,7 +8,6 @@ import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
@@ -97,9 +96,17 @@ object Dexter {
         return out
     }
 
+    private val GENRE_ID_RE = Regex("""genre-(\d+)$""")
+    private val DIACRITICS_RE = Regex("\\p{M}+")
+    private val SLUG_NON_ALNUM_RE = Regex("[^a-z0-9]+")
+    private val REF_SHOW_RE = Regex("""^/(?:watch/)?(show|movie)/(\d+)(?:-([^/]*))?""")
+    private val REF_WATCH_RE = Regex("""^/watch/(\d+)(?:-([^/]*))?""")
+    private val EP_DEFAULT_RE = Regex("""(?i)episode\s*\d+""")
+    private val TV_EP_RE = Regex("""^/watch/show/(\d+)[^/]*/(\d+)/(\d+)""")
+
     private fun shelfTitle(s: JSONObject): String {
         val title = str(s, "title")
-        Regex("""genre-(\d+)$""").find(str(s, "id"))?.groupValues?.get(1)?.toIntOrNull()?.let { GENRE_VI[it] }?.let { return it }
+        GENRE_ID_RE.find(str(s, "id"))?.groupValues?.get(1)?.toIntOrNull()?.let { GENRE_VI[it] }?.let { return it }
         return SHELF_VI[title] ?: title
     }
 
@@ -163,18 +170,18 @@ object Dexter {
 
     /** "I'm Not Ashamed" → "i-m-not-ashamed" (như đường dẫn của trang; trang chỉ đọc mã số đứng trước). */
     fun slug(title: String): String =
-        Normalizer.normalize(title, Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "").replace('đ', 'd').replace('Đ', 'D')
-            .lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "phim" }
+        Normalizer.normalize(title, Normalizer.Form.NFD).replace(DIACRITICS_RE, "").replace('đ', 'd').replace('Đ', 'D')
+            .lowercase(Locale.ROOT).replace(SLUG_NON_ALNUM_RE, "-").trim('-').ifEmpty { "phim" }
 
     // ---- Chi tiết phim ----
 
     /** Phim / phim bộ trong địa chỉ của app: (phim bộ?, mã TMDB, slug). */
     private fun ref(url: String): Triple<Boolean, Long, String> {
         val p = URI(url).path
-        Regex("""^/(?:watch/)?(show|movie)/(\d+)(?:-([^/]*))?""").find(p)?.let {
+        REF_SHOW_RE.find(p)?.let {
             return Triple(it.groupValues[1] == "show", it.groupValues[2].toLong(), it.groupValues[3])
         }
-        Regex("""^/watch/(\d+)(?:-([^/]*))?""").find(p)?.let { return Triple(false, it.groupValues[1].toLong(), it.groupValues[2]) }
+        REF_WATCH_RE.find(p)?.let { return Triple(false, it.groupValues[1].toLong(), it.groupValues[2]) }
         throw IOException("Địa chỉ phim lạ: $url")
     }
 
@@ -187,14 +194,8 @@ object Dexter {
             .filter { !it.has("playable") || it.optBoolean("playable") }
             .map { it.optInt("number") }
             .sortedWith(compareBy({ it == 0 }, { it })) // mùa đặc biệt (0) xuống cuối
-        // Các mùa tải song song (tối đa 6 cùng lúc) — phim bộ dài có hàng chục mùa
-        val pool = Executors.newFixedThreadPool(6)
-        val bodies = try {
-            pool.invokeAll(seasons.map { n -> Callable { runCatching { get("$o/api/tv/$id/season/$n?site=$SITE") }.getOrNull() } }, 60, TimeUnit.SECONDS)
-                .map { f -> runCatching { f.get() }.getOrNull() }
-        } finally {
-            pool.shutdownNow()
-        }
+        // Các mùa tải song song trên AppPools.net — phim bộ dài có hàng chục mùa
+        val bodies = AppPools.parallel(AppPools.net, seasons.map { n -> { get("$o/api/tv/$id/season/$n?site=$SITE") } }, 60_000L)
         return parseShow(show, seasons.zip(bodies).mapNotNull { (n, b) -> b?.let { n to it } }, o)
     }
 
@@ -225,7 +226,7 @@ object Dexter {
             val eps = objects(JSONObject(body).optJSONArray("episodes")).mapNotNull { e ->
                 if (e.has("playable") && !e.optBoolean("playable")) return@mapNotNull null
                 val ep = e.optInt("episode").takeIf { it > 0 } ?: return@mapNotNull null
-                val name = str(e, "title").takeIf { it.isNotEmpty() && !it.matches(Regex("""(?i)episode\s*\d+""")) }
+                val name = str(e, "title").takeIf { it.isNotEmpty() && !EP_DEFAULT_RE.matches(it) }
                 Episode("Tập $ep" + (name?.let { " · $it" } ?: ""), "$o/watch/show/$id-$s/$n/$ep")
             }
             if (eps.isEmpty()) null else EpisodeGroup(if (n == 0) FilmDetail.SPECIALS else "Mùa $n", eps)
@@ -262,14 +263,13 @@ object Dexter {
     fun source(epUrl: String): EpisodeSource {
         val o = ApiSite.origin(epUrl)
         val p = URI(epUrl).path
-        val tvEp = Regex("""^/watch/show/(\d+)[^/]*/(\d+)/(\d+)""").find(p)?.groupValues
+        val tvEp = TV_EP_RE.find(p)?.groupValues
         val key = if (tvEp != null) "tv/${tvEp[1]}/${tvEp[2]}/${tvEp[3]}" else "movie/${ref(epUrl).second}"
         val api = if (tvEp != null) "$o/api/tv/${tvEp[1]}/episode/${tvEp[2]}/${tvEp[3]}?site=$SITE" else "$o/api/movie/${ref(epUrl).second}?site=$SITE"
         val subsList = "$o/api/subs/list/$key"
-        var subs: Pair<List<SubTrack>, Boolean>? = null
-        val t = Thread { subs = runCatching { subtitles(get(subsList), "$o/api/subs/file/$key/") }.getOrNull() }.apply { start() }
+        val subsFuture = AppPools.net.submit(Callable { runCatching { subtitles(get(subsList), "$o/api/subs/file/$key/") }.getOrNull() })
         val body = get(api)
-        t.join(8000)
+        val subs = runCatching { subsFuture.get(8, TimeUnit.SECONDS) }.getOrNull()
         val (list, pending) = subs ?: (emptyList<SubTrack>() to true)
         return parseSource(body, epUrl, list, if (pending) subsList else null)
     }

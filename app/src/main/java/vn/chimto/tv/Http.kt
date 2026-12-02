@@ -23,19 +23,25 @@ object Http {
      * Mở kết nối, tự đi theo chuyển hướng (kể cả http → https, đổi tên miền).
      * headers ghi đè header mặc định (vd User-Agent của WebView).
      */
-    fun open(url: String, headers: Map<String, String> = emptyMap()): HttpURLConnection {
+    fun open(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        connectMs: Int = 15_000,
+        readMs: Int = 20_000,
+    ): HttpURLConnection {
         var current = url
         repeat(8) {
             val c = connection(current)
             c.instanceFollowRedirects = false
-            c.connectTimeout = 15_000
-            c.readTimeout = 20_000
+            c.connectTimeout = connectMs
+            c.readTimeout = readMs
             c.setRequestProperty("User-Agent", UA)
             c.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
             for ((k, v) in headers) c.setRequestProperty(k, v)
             val code = c.responseCode
             if (code !in 300..399) return c
             val location = c.getHeaderField("Location")
+            drainQuietly(c)
             c.disconnect()
             if (location.isNullOrBlank()) throw IOException("HTTP $code không có Location")
             current = URL(URL(current), location).toString()
@@ -47,23 +53,45 @@ object Http {
      * Như [open] nhưng đi thẳng bằng mạng của máy (DNS của máy, không qua cổng nội bộ) — chỉ để thử lại khi mạng của app hỏng
      * với một máy chủ (Truyền hình: danh sách kênh / lịch / luồng), không dùng khi đang bật proxy.
      */
-    fun openDirect(url: String, headers: Map<String, String> = emptyMap()): HttpURLConnection {
+    fun openDirect(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        connectMs: Int = 15_000,
+        readMs: Int = 20_000,
+    ): HttpURLConnection {
         var current = url
         repeat(8) {
             val c = URL(current).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
             c.instanceFollowRedirects = false
-            c.connectTimeout = 15_000
-            c.readTimeout = 20_000
+            c.connectTimeout = connectMs
+            c.readTimeout = readMs
             c.setRequestProperty("User-Agent", UA)
             for ((k, v) in headers) c.setRequestProperty(k, v)
             val code = c.responseCode
             if (code !in 300..399) return c
             val location = c.getHeaderField("Location")
+            drainQuietly(c)
             c.disconnect()
             if (location.isNullOrBlank()) throw IOException("HTTP $code không có Location")
             current = URL(URL(current), location).toString()
         }
         throw IOException("Chuyển hướng quá nhiều lần: $url")
+    }
+
+    /** Drain small redirect/error bodies so HttpURLConnection can return the socket to its keep-alive pool. */
+    internal fun drainQuietly(c: HttpURLConnection, maxBytes: Int = 8192) {
+        val stream = runCatching { if (c.responseCode >= 400) c.errorStream else c.inputStream }.getOrNull() ?: return
+        runCatching {
+            stream.use { s ->
+                val buf = ByteArray(1024)
+                var total = 0
+                while (total < maxBytes) {
+                    val n = s.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (n < 0) break
+                    total += n
+                }
+            }
+        }
     }
 
     /** Bật proxy thì đi qua cổng SOCKS5 nội bộ của AppProxy, không thì theo mạng mặc định của máy. */
@@ -115,7 +143,11 @@ object Http {
         val c = open(url, headers)
         try {
             val code = c.responseCode
-            if (code >= 400) throw failure(c, code)
+            if (code >= 400) {
+                val err = failure(c, code)
+                drainQuietly(c)
+                throw err
+            }
             val body = c.inputStream.use { readText(it, c.contentType) }
             return Response(c.url.toString(), code, body)
         } finally {

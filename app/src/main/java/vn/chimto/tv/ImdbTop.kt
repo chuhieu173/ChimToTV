@@ -5,9 +5,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.Locale
-import java.util.concurrent.Callable
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 /**
  * Điểm IMDb của một phim — lấy thẳng từ dữ liệu KKPhim (phimapi.com có sẵn imdb.vote_average / vote_count, khoảng 60% phim
@@ -72,24 +69,24 @@ object ImdbTop {
 
     @Volatile var cacheDir: File? = null
 
+    private val PAGE_STRIP_RE = Regex("[?&]page=\\d+")
+    private val PAGE_REPLACE_RE = Regex("([?&])page=\\d+")
+    private val LIMIT_REPLACE_RE = Regex("([?&])limit=\\d+")
+    private val HAS_PAGE_RE = Regex("[?&]page=")
+    private val HAS_LIMIT_RE = Regex("[?&]limit=")
+
     /** Trang «Điểm IMDb cao»: mỗi nhóm một hàng (hồ sơ trẻ em: chỉ hoạt hình). */
     fun page(kids: Boolean): FilmPage {
         val groups = GROUPS.filter { !kids || it.kids }
-        val pool = Executors.newFixedThreadPool(4)
-        try {
-            val lists = pool.invokeAll(groups.map { g -> Callable { runCatching { group(g) }.getOrNull() } }, 120, TimeUnit.SECONDS)
-                .map { f -> runCatching { f.get() }.getOrNull() }
-            val sections = groups.zip(lists).mapNotNull { (g, films) -> films?.takeIf { it.isNotEmpty() }?.let { Section(g.title, it) } }
-            if (sections.isEmpty()) throw IOException("Không tải được điểm IMDb (danh sách KKPhim)")
-            return FilmPage(emptyList(), null, sections)
-        } finally {
-            pool.shutdownNow()
-        }
+        val lists = AppPools.parallel(AppPools.net, groups.map { g -> { group(g) } }, 120_000L)
+        val sections = groups.zip(lists).mapNotNull { (g, films) -> films?.takeIf { it.isNotEmpty() }?.let { Section(g.title, it) } }
+        if (sections.isEmpty()) throw IOException("Không tải được điểm IMDb (danh sách KKPhim)")
+        return FilmPage(emptyList(), null, sections)
     }
 
     /** Xếp một danh mục KKPhim theo IMDb: 5 trang đầu (≈ 320 phim mới cập nhật), phim từ 1000 lượt chấm. */
     fun forList(url: String): FilmPage {
-        val key = "list|" + url.replace(Regex("[?&]page=\\d+"), "")
+        val key = "list|" + url.replace(PAGE_STRIP_RE, "")
         cached(key)?.let { return FilmPage(it, null) }
         val urls = (1..5).map { withPage(url, it) }
         val films = fetch(urls)
@@ -107,24 +104,18 @@ object ImdbTop {
         return ranked
     }
 
-    /** Tải các trang song song (tối đa 4 cùng lúc); trang lỗi thì bỏ, lỗi hết thì báo. */
+    /** Tải các trang song song trên AppPools.net; trang lỗi thì bỏ, lỗi hết thì báo. */
     private fun fetch(urls: List<String>): List<Film> {
-        val pool = Executors.newFixedThreadPool(4)
-        try {
-            val pages = pool.invokeAll(urls.map { u -> Callable { runCatching { Site.list(u).films }.getOrNull() } }, 90, TimeUnit.SECONDS)
-                .map { f -> runCatching { f.get() }.getOrNull() }
-            if (pages.all { it == null }) throw IOException("Không tải được danh sách KKPhim")
-            return pages.filterNotNull().flatten().distinctBy { it.url }
-        } finally {
-            pool.shutdownNow()
-        }
+        val pages = AppPools.parallel(AppPools.net, urls.map { u -> { Site.list(u).films } }, 90_000L)
+        if (pages.all { it == null }) throw IOException("Không tải được danh sách KKPhim")
+        return pages.filterNotNull().flatten().distinctBy { it.url }
     }
 
     /** Trang thứ n, mỗi trang PAGE_SIZE phim (thay page= / limit= có sẵn). */
     internal fun withPage(url: String, page: Int): String {
-        var u = url.replace(Regex("([?&])page=\\d+"), "$1page=$page").replace(Regex("([?&])limit=\\d+"), "$1limit=$PAGE_SIZE")
-        if (!Regex("[?&]page=").containsMatchIn(u)) u += (if ('?' in u) "&" else "?") + "page=$page"
-        if (!Regex("[?&]limit=").containsMatchIn(u)) u += "&limit=$PAGE_SIZE"
+        var u = url.replace(PAGE_REPLACE_RE, "$1page=$page").replace(LIMIT_REPLACE_RE, "$1limit=$PAGE_SIZE")
+        if (!HAS_PAGE_RE.containsMatchIn(u)) u += (if ('?' in u) "&" else "?") + "page=$page"
+        if (!HAS_LIMIT_RE.containsMatchIn(u)) u += "&limit=$PAGE_SIZE"
         return u
     }
 

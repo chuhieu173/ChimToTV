@@ -26,14 +26,46 @@ object IptvReminders {
     private const val CHANNEL = "iptv_reminders"
     private var resumed: Activity? = null
     private var showing = false
+    private val cacheLock = Any()
+    @Volatile private var cachedRaw: String? = null
+    @Volatile private var cachedList: List<JSONObject> = emptyList()
 
-    private fun all(): List<JSONObject> = runCatching {
-        val a = JSONArray(Prefs.iptvGet("iptv_reminders") ?: "[]")
-        (0 until a.length()).map(a::getJSONObject)
-    }.getOrDefault(emptyList())
+    private fun all(): List<JSONObject> {
+        val raw = Prefs.iptvGet("iptv_reminders")
+        if (raw.isNullOrEmpty() || raw == "[]") {
+            if (cachedRaw != raw) {
+                synchronized(cacheLock) {
+                    cachedRaw = raw
+                    cachedList = emptyList()
+                }
+            }
+            return emptyList()
+        }
+        if (raw == cachedRaw) return cachedList
+        return synchronized(cacheLock) {
+            if (raw == cachedRaw) return@synchronized cachedList
+            val parsed = runCatching {
+                val a = JSONArray(raw)
+                List(a.length()) { a.getJSONObject(it) }
+            }.getOrDefault(emptyList())
+            cachedRaw = raw
+            cachedList = parsed
+            parsed
+        }
+    }
+
+    private fun writeAll(list: List<JSONObject>) {
+        val copy = list.toList()
+        val raw = JSONArray(copy).toString()
+        synchronized(cacheLock) {
+            cachedRaw = raw
+            cachedList = copy
+        }
+        Prefs.iptvSet("iptv_reminders", raw)
+    }
 
     private fun save(list: List<JSONObject>, c: Context) {
-        Prefs.iptvSet("iptv_reminders", JSONArray(list).toString())
+        writeAll(list)
         schedule(c)
     }
 
@@ -122,7 +154,7 @@ object IptvReminders {
         val due = list.firstOrNull { it.optLong("at") <= now } ?: return
         // Bỏ nhắc quá cũ (máy tắt lúc tới giờ): chương trình đã qua 30 phút
         val rest = list.filter { it !== due }
-        Prefs.iptvSet("iptv_reminders", JSONArray(rest).toString())
+        writeAll(rest)
         schedule(a)
         if (now / 1000.0 > due.optDouble("s") + 30 * 60) return
         showing = true
@@ -159,7 +191,7 @@ object IptvReminders {
         val now = System.currentTimeMillis()
         val list = all()
         val due = list.filter { it.optLong("at") <= now }
-        Prefs.iptvSet("iptv_reminders", JSONArray(list.filter { it.optLong("at") > now }).toString())
+        writeAll(list.filter { it.optLong("at") > now })
         schedule(c)
         val nm = c.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null) {

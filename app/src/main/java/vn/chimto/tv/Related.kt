@@ -1,5 +1,8 @@
 package vn.chimto.tv
 
+import java.util.concurrent.Callable
+import java.util.concurrent.TimeUnit
+
 /**
  * Phim liên quan ở trang phim (từ 2.12; iPad: Related.swift, Windows: Related.cs):
  * - «Cùng bộ»: các phần / mùa khác của cùng bộ — tìm theo tên gốc (bỏ «Phần N / Season N / Mùa N», năm, «– 20 Tập», phần sau
@@ -17,6 +20,9 @@ object Related {
     private val EPISODES = Regex("""(?i)\s[–\-]\s*\d+\s*tập.*$""")
     private val YEAR = Regex("""\(\s*(?:19|20)\d{2}\s*\)|\b(?:19|20)\d{2}\b""")
     private val BRACKETS = Regex("""\([^)]*\)|\[[^\]]*]""")
+    private val WS = Regex("""\s+""")
+    private val END_NUM = Regex("""\s\d{1,2}$""")
+    private val CAPTURE_END_NUM = Regex("""\s(\d{1,2})$""")
 
     /** Tên để tìm (còn dấu): «Tiên Nghịch (Phần 2) 2024 – 20 Tập» → «Tiên Nghịch». */
     fun searchName(title: String): String {
@@ -25,13 +31,13 @@ object Related {
         t = YEAR.replace(t, " ")
         t = BRACKETS.replace(t, " ")
         t = t.substringBefore(':').substringBefore(" - ")
-        val out = t.replace(Regex("""\s+"""), " ").trim().trimEnd('-', '–', ' ')
+        val out = t.replace(WS, " ").trim().trimEnd('-', '–', ' ')
         return out.ifEmpty { title.trim() }
     }
 
     /** Tên gốc để so cùng bộ (chuẩn hoá, bỏ số phần đứng cuối): «Đấu Phá Thương Khung 5» → «dau pha thuong khung». */
     fun base(title: String): String {
-        val n = KkPhim.norm(searchName(title)).replace(Regex("""\s\d{1,2}$"""), "").trim()
+        val n = KkPhim.norm(searchName(title)).replace(END_NUM, "").trim()
         return n.ifEmpty { KkPhim.norm(title) }
     }
 
@@ -40,7 +46,7 @@ object Related {
         PART.find(title)?.let { return it.groupValues[1].toIntOrNull() }
         // «Đấu Phá Thương Khung 4: Đào Vong», «Thế Giới Hoàn Mỹ 3»: số đứng cuối phần tên trước dấu «:»
         val n = KkPhim.norm(EPISODES.replace(YEAR.replace(title.substringBefore(':'), " "), " "))
-        return Regex("""\s(\d{1,2})$""").find(n)?.groupValues?.get(1)?.toIntOrNull()
+        return CAPTURE_END_NUM.find(n)?.groupValues?.get(1)?.toIntOrNull()
     }
 
     /** Cùng bộ với phim đang xem: tên gốc trùng (đủ dài để khỏi trùng nhầm), không phải chính phim đó (cùng tên đầy đủ). */
@@ -72,25 +78,37 @@ object Related {
     /** Gốc (https://tên-miền) của trang chứa phim. */
     private fun originOf(url: String) = Site.originOf(url) ?: url.substringBefore("/", url)
 
-    /** Tải các hàng (chạy ở luồng nền; lỗi một nguồn thì bỏ nguồn đó). */
+    /** Tải các hàng song song trên AppPools.net (chạy ở luồng nền; lỗi một nguồn thì bỏ nguồn đó). */
     fun load(title: String, url: String): List<Row> {
         val rows = ArrayList<Row>()
         val name = searchName(title)
-        // Cùng bộ: trang của phim trước (cùng nguồn, mở nhanh), rồi KKPhim
         val src = HomeFeed.sources()
         val origins = listOfNotNull(originOf(url), src.kk).distinct()
-        val found = origins.flatMap { o -> runCatching { Site.search(name, o).films }.getOrDefault(emptyList()) }
+        val kids = Prefs.kids
+
+        // Fan out origin searches and the similar-genre pipeline in parallel on AppPools.net.
+        val searchFutures = origins.map { o ->
+            AppPools.net.submit(Callable { runCatching { Site.search(name, o).films }.getOrDefault(emptyList()) })
+        }
+        val similarFuture = AppPools.net.submit(Callable<Pair<String, List<Film>>?> {
+            if (FilmTags.needsLookup(title)) runCatching { FilmTags.lookup(title) }
+            val tags = FilmTags.of(title) ?: return@Callable null
+            val similar = HomeFeed.relatedList(tags, kids) ?: return@Callable null
+            val list = runCatching { Site.list(similar.first).films }.getOrDefault(emptyList())
+            similar.second to list
+        })
+
+        val found = searchFutures.flatMap { f -> runCatching { f.get(15, TimeUnit.SECONDS) }.getOrDefault(emptyList()) }
         val series = pickSeries(title, url, found)
         if (series.isNotEmpty()) rows += Row("series", "Cùng bộ «$name»", series)
-        // Cùng thể loại (tra thể loại qua KKPhim theo tên, nhớ chung cả nhà)
-        if (FilmTags.needsLookup(title)) runCatching { FilmTags.lookup(title) }
-        val tags = FilmTags.of(title)
-        val similar = tags?.let { HomeFeed.relatedList(it, Prefs.kids) }
-        if (similar != null) {
-            val list = runCatching { Site.list(similar.first).films }.getOrDefault(emptyList())
+
+        val similarRes = runCatching { similarFuture.get(15, TimeUnit.SECONDS) }.getOrNull()
+        if (similarRes != null) {
+            val (label, list) = similarRes
             val watched = Prefs.history.map { KkPhim.norm(it.title) }.toSet()
-            val films = pickSimilar(title, url, list, watched).filterNot { f -> series.any { it.url == f.url } }
-            if (films.isNotEmpty()) rows += Row("similar", "Cùng thể loại · ${similar.second}", films)
+            val seriesUrls = series.mapTo(HashSet()) { it.url }
+            val films = pickSimilar(title, url, list, watched).filterNot { it.url in seriesUrls }
+            if (films.isNotEmpty()) rows += Row("similar", "Cùng thể loại · $label", films)
         }
         return rows
     }

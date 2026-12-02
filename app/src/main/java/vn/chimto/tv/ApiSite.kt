@@ -7,8 +7,9 @@ import java.io.IOException
 import java.net.URI
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.concurrent.thread
+import java.util.concurrent.Future
 
 /**
  * Trang phim dựng bằng React (trang trắng + JS, vd mephim.ddns.net) có API JSON riêng ở /api/movies/… (nguồn KKPhim,
@@ -37,6 +38,29 @@ object ApiSite {
     }
     private val notApi = ConcurrentHashMap.newKeySet<String>()
     private const val CDN = "https://phimimg.com"
+    private const val DETAIL_TTL_MS = 5 * 60_000L
+    private const val DETAIL_CACHE_MAX = 20
+
+    private val WS_RE = Regex("\\s+")
+    private val NUM_RE = Regex("""\d+(\.\d+)?""")
+    private val TAP_ZERO_RE = Regex("""^(Tập\s*)0+(\d)""", RegexOption.IGNORE_CASE)
+    private val SV_RE = Regex("""[?&]sv=(\d+)""")
+    private val PAGE_RE = Regex("""([?&]page=)\d+""")
+    private val SIGNED_MASTER_RE = Regex("""signedMasterUrl\s*:\s*"(https?://[^"]+)"""")
+    private val BASE_URL_RE = Regex("""baseUrl\s*=\s*"(https?://[^"]+)"""")
+    private val VIDEO_HASH_RE = Regex("""videoHash\s*=\s*"([0-9a-zA-Z-]+)"""")
+
+    /** 5-min LRU cache of raw film detail JSON so [source] hits RAM in 0ms right after [detail]. */
+    private val detailJsonCache = object : LinkedHashMap<String, Pair<Long, JSONObject>>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, JSONObject>>?) = size > DETAIL_CACHE_MAX
+    }
+
+    /** Overridable in unit tests to verify single-parse / zero-network-call cache hits. */
+    internal var fetcher: (String) -> String = { u -> Http.get(u, mapOf("Accept" to "application/json")).body }
+
+    internal fun clearDetailCache() {
+        synchronized(detailJsonCache) { detailJsonCache.clear() }
+    }
 
     /** Menu cố định (API không có danh sách mục): hoạt hình Trung Quốc lên đầu như các trang khác của app. */
     private val MENU = listOf(
@@ -130,7 +154,7 @@ object ApiSite {
         val host = Site.hostOf(base) ?: return false
         if (host in known) return true
         if (host in notApi) return false
-        val ok = runCatching { JSONObject(get("${origin(base)}/api/movies/newest?page=1&limit=1")).optJSONArray("items") != null }
+        val ok = runCatching { getJson("${origin(base)}/api/movies/newest?page=1&limit=1").optJSONArray("items") != null }
             .getOrDefault(false)
         (if (ok) known else notApi) += host
         return ok
@@ -171,7 +195,7 @@ object ApiSite {
                 "Song ngữ / Thuyết minh" to "$o/api/movies/song-ngu",
             )
         }
-        val sections = sections(blocks) { parseItems(get(it), o) }
+        val sections = sections(blocks) { parseItems(getJson(it), o) }
         return Home(sections, menu(base), null)
     }
 
@@ -199,19 +223,21 @@ object ApiSite {
     /** Nội dung JSON của một API (KKPhim: gọi thẳng phimapi.com; trang lỗi thì phimapi.com) — trang chủ tổng hợp dùng. */
     fun json(url: String): String = get(url)
 
-    /** Các khối trang chủ tải song song (TV mạng chậm đỡ chờ); khối nào lỗi / rỗng thì bỏ, lỗi hết thì báo lỗi. */
+    /** Các khối trang chủ tải song song trên AppPools.net; khối nào lỗi / rỗng thì bỏ, lỗi hết thì báo lỗi. */
     fun sections(blocks: List<Pair<String, String>>, load: (String) -> List<Film>): List<Section> {
         val found = arrayOfNulls<Section>(blocks.size)
-        var error: Throwable? = null
-        blocks.mapIndexed { i, (title, url) ->
-            thread {
+        val error = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+        val futures: List<Future<*>> = blocks.mapIndexed { i, (title, url) ->
+            AppPools.net.submit(Callable {
                 runCatching { load(url) }
                     .onSuccess { if (it.isNotEmpty()) found[i] = Section(title, it) }
-                    .onFailure { error = it }
-            }
-        }.forEach { it.join() }
+                    .onFailure { error.compareAndSet(null, it) }
+            })
+        }
+        futures.forEach { runCatching { it.get() } }
         val sections = found.filterNotNull()
-        if (sections.isEmpty()) throw (error as? IOException ?: IOException("Không tải được danh sách phim", error))
+        val err = error.get()
+        if (sections.isEmpty()) throw (err as? IOException ?: IOException("Không tải được danh sách phim", err))
         return sections
     }
 
@@ -219,14 +245,15 @@ object ApiSite {
         NguonC.isSite(url) -> NguonC.list(url)
         Stremio.isSite(url) -> Stremio.list(url)
         Dexter.isSite(url) -> Dexter.list(url)
-        else -> parseList(get(url), url)
+        else -> parseList(getJson(url), url)
     }
 
     /** Danh sách có phân trang (data.params.pagination; VSMOV: pagination ở gốc) → trang sau = page + 1. */
-    fun parseList(body: String, url: String): FilmPage {
+    fun parseList(body: String, url: String): FilmPage = parseList(JSONObject(body), url)
+
+    fun parseList(root: JSONObject, url: String): FilmPage {
         val o = origin(url)
-        val films = parseItems(body, o)
-        val root = JSONObject(body)
+        val films = parseItems(root, o)
         val p = (root.optJSONObject("data") ?: root).optJSONObject("params")?.optJSONObject("pagination")
             ?: root.optJSONObject("pagination")
         val page = p?.optInt("currentPage") ?: 0
@@ -269,8 +296,9 @@ object ApiSite {
     }
 
     /** Phim trong một phản hồi danh sách (items ở gốc hoặc trong data). */
-    fun parseItems(body: String, origin: String): List<Film> {
-        val root = JSONObject(body)
+    fun parseItems(body: String, origin: String): List<Film> = parseItems(JSONObject(body), origin)
+
+    fun parseItems(root: JSONObject, origin: String): List<Film> {
         val data = root.optJSONObject("data") ?: root
         val cdn = str(data, "APP_DOMAIN_CDN_IMAGE").ifEmpty { str(root, "cdnDomain") }.ifEmpty { CDN }
         val items = data.optJSONArray("items") ?: return emptyList()
@@ -286,15 +314,32 @@ object ApiSite {
 
     // ---- Chi tiết phim ----
 
+    private fun cachedDetailJson(film: String): JSONObject? {
+        val now = System.currentTimeMillis()
+        return synchronized(detailJsonCache) {
+            detailJsonCache[film]?.takeIf { now - it.first < DETAIL_TTL_MS }?.second
+        }
+    }
+
+    private fun fetchDetailJson(film: String): JSONObject {
+        val root = getJson(detailApi(film))
+        synchronized(detailJsonCache) { detailJsonCache[film] = System.currentTimeMillis() to root }
+        return root
+    }
+
     fun detail(url: String): FilmDetail = when {
         NguonC.isSite(url) -> NguonC.detail(url)
         Stremio.isSite(url) -> Stremio.detail(url)
         Dexter.isSite(url) -> Dexter.detail(url)
-        else -> parseDetail(get(detailApi(url)), filmUrl(url))
+        else -> {
+            val film = filmUrl(url)
+            parseDetail(fetchDetailJson(film), film)
+        }
     }
 
-    fun parseDetail(body: String, url: String): FilmDetail {
-        val root = JSONObject(body)
+    fun parseDetail(body: String, url: String): FilmDetail = parseDetail(JSONObject(body), url)
+
+    fun parseDetail(root: JSONObject, url: String): FilmDetail {
         val m = root.optJSONObject("movie") ?: throw IOException("Không đọc được thông tin phim")
         val desc = str(m, "content").takeIf { it.isNotEmpty() }?.let { Jsoup.parse(it).text().trim() }?.ifEmpty { null }
         val info = listOf(
@@ -312,7 +357,7 @@ object ApiSite {
                 if (str(e, "link_m3u8").isEmpty() && str(e, "link_embed").isEmpty()) return@mapNotNull null
                 Episode(title(str(e, "name").ifEmpty { slug }), "$url/$slug?sv=$i")
             }.distinctBy { it.url }
-            val name = str(s, "server_name").replace(Regex("\\s+"), " ") // VSMOV: "Vietsub\r\n      #1"
+            val name = str(s, "server_name").replace(WS_RE, " ") // VSMOV: "Vietsub\r\n      #1"
             if (eps.isEmpty()) null else EpisodeGroup(name.ifEmpty { "Bản ${i + 1}" }, eps)
         }
         return FilmDetail(
@@ -324,24 +369,23 @@ object ApiSite {
     /** "Tập 01" → "Tập 1", "164" → "Tập 164" (VSMOV ghi số trần); "Full" giữ nguyên. */
     fun title(name: String): String {
         val n = name.trim()
-        if (n.matches(Regex("""\d+(\.\d+)?"""))) return "Tập " + n.trimStart('0').ifEmpty { "0" }
-        return Regex("""^(Tập\s*)0+(\d)""", RegexOption.IGNORE_CASE).replace(n) { it.groupValues[1] + it.groupValues[2] }
+        if (NUM_RE.matches(n)) return "Tập " + n.trimStart('0').ifEmpty { "0" }
+        return TAP_ZERO_RE.replace(n) { it.groupValues[1] + it.groupValues[2] }
     }
 
     // ---- Tập phim ----
 
     /**
      * Hai server cho mỗi tập: luồng HLS (app tự phát, bỏ quảng cáo chèn giữa phim) và trình phát nhúng của KKPhim (dự
-     * phòng). Link đọc sẵn từ chi tiết phim (đã có trong bộ nhớ đệm của Site khi mở từ trang phim).
+     * phòng). Đọc thẳng từ detailJsonCache (0ms) nếu vừa mở chi tiết phim.
      */
     fun source(epUrl: String): EpisodeSource {
         if (NguonC.isSite(epUrl)) return NguonC.source(epUrl)
         if (Stremio.isSite(epUrl)) return Stremio.source(epUrl)
         if (Dexter.isSite(epUrl)) return Dexter.source(epUrl)
         val film = filmUrl(epUrl)
-        val body = get(detailApi(film))
-        val root = JSONObject(body)
-        val sv = Regex("""[?&]sv=(\d+)""").find(epUrl)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val root = cachedDetailJson(film) ?: fetchDetailJson(film)
+        val sv = SV_RE.find(epUrl)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val tap = URI(epUrl).path.trimEnd('/').substringAfterLast('/')
         val servers = objects(root.optJSONArray("episodes"))
         val e = (listOfNotNull(servers.getOrNull(sv)) + servers).firstNotNullOfOrNull { s ->
@@ -375,9 +419,9 @@ object ApiSite {
     }
 
     fun vsHlsFrom(page: String): String? {
-        Regex("""signedMasterUrl\s*:\s*"(https?://[^"]+)"""").find(page)?.let { return it.groupValues[1] }
-        val base = Regex("""baseUrl\s*=\s*"(https?://[^"]+)"""").find(page)?.groupValues?.get(1) ?: return null
-        val hash = Regex("""videoHash\s*=\s*"([0-9a-zA-Z-]+)"""").find(page)?.groupValues?.get(1) ?: return null
+        SIGNED_MASTER_RE.find(page)?.let { return it.groupValues[1] }
+        val base = BASE_URL_RE.find(page)?.groupValues?.get(1) ?: return null
+        val hash = VIDEO_HASH_RE.find(page)?.groupValues?.get(1) ?: return null
         return "$base/stream/$hash/master.m3u8"
     }
 
@@ -402,27 +446,40 @@ object ApiSite {
     }
 
     fun withPage(url: String, page: Int): String {
-        val p = Regex("""([?&]page=)\d+""")
-        return if (p.containsMatchIn(url)) url.replace(p, "\$1$page") else url + (if ('?' in url) "&" else "?") + "page=$page"
+        return if (PAGE_RE.containsMatchIn(url)) url.replace(PAGE_RE, "\$1$page") else url + (if ('?' in url) "&" else "?") + "page=$page"
     }
 
     /**
-     * Gọi API của trang; trang lỗi (máy chủ của trang hay báo 500 «Failed to fetch … from providers» khi nguồn chậm) thì
-     * gọi thẳng nguồn KKPhim (phimapi.com — cùng định dạng), như chính trang web làm.
+     * Single-parse JSON fetch: parses [JSONObject] once, validates error responses on that same object,
+     * and falls back to phimapi.com when a mirror returns 5xx / error JSON.
      */
-    private fun get(url: String): String {
-        // Trang KKPhim: gọi thẳng phimapi.com (kkphim.com không có /api/movies)
-        if (isKk(url)) return Http.get(fallback(url) ?: url, mapOf("Accept" to "application/json")).body.also(::checkJson)
-        val first = runCatching { Http.get(url, mapOf("Accept" to "application/json")).body.also(::checkJson) }
+    fun getJson(url: String): JSONObject {
+        if (isKk(url)) return parseChecked(fetcher(fallback(url) ?: url))
+        val first = runCatching { parseChecked(fetcher(url)) }
         val alt = first.exceptionOrNull()?.let { fallback(url) } ?: return first.getOrThrow()
-        return runCatching { Http.get(alt, mapOf("Accept" to "application/json")).body.also(::checkJson) }
-            .getOrElse { throw first.exceptionOrNull()!! }
+        return runCatching { parseChecked(fetcher(alt)) }.getOrElse { throw first.exceptionOrNull()!! }
     }
 
-    /** Phản hồi lỗi dạng {"error": "…"} (HTTP 200 vẫn có thể là lỗi) → ngoại lệ. */
-    private fun checkJson(body: String) {
+    private fun parseChecked(body: String): JSONObject {
         val o = JSONObject(body)
         if (o.has("error") && !o.has("items") && !o.has("data") && !o.has("movie")) throw IOException(o.optString("error"))
+        return o
+    }
+
+    /**
+     * Gọi API của trang; trả chuỗi JSON thô (dùng cho Feed.parseKk). Chỉ parse kiểm lỗi khi phản hồi chứa `"error"`
+     * để tránh giải mã JSON hai lần trên đường nóng.
+     */
+    private fun get(url: String): String {
+        if (isKk(url)) return fetcher(fallback(url) ?: url).also(::checkJson)
+        val first = runCatching { fetcher(url).also(::checkJson) }
+        val alt = first.exceptionOrNull()?.let { fallback(url) } ?: return first.getOrThrow()
+        return runCatching { fetcher(alt).also(::checkJson) }.getOrElse { throw first.exceptionOrNull()!! }
+    }
+
+    /** Phản hồi lỗi dạng {"error": "…"} hoặc không phải JSON (HTML lỗi) → ngoại lệ để thử dự phòng. */
+    private fun checkJson(body: String) {
+        if (!body.trimStart().startsWith("{") || "\"error\"" in body) parseChecked(body)
     }
 
     /** Địa chỉ tương ứng trên phimapi.com của một API của trang (không có thì null, vd thịnh hành / song ngữ). */
