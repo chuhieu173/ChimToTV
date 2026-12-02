@@ -46,7 +46,7 @@ class SettingsActivity : BaseActivity() {
     private lateinit var settingsTabsRow: LinearLayout
     private lateinit var settingsScroll: ScrollView
     private lateinit var settingsBody: LinearLayout
-    private val navItems = ArrayList<TextView>()
+    private val navItems = ArrayList<View>()
     private val tabItems = ArrayList<TextView>()
     private var activeCategory = 0
     private var profilesOnlyMode = false
@@ -131,9 +131,9 @@ class SettingsActivity : BaseActivity() {
 
         for (i in categories.indices) {
             val cat = categories[i]
-            val nav = (inflater.inflate(R.layout.item_menu, settingsNavList, false) as TextView).apply {
+            val nav = inflater.inflate(R.layout.item_menu, settingsNavList, false).apply {
                 id = View.generateViewId()
-                text = cat.label
+                findViewById<TextView>(R.id.menuText).text = cat.label
                 setOnFocusChangeListener { _, hasFocus ->
                     if (hasFocus && activeCategory != i) selectCategory(i, focusDetail = false)
                 }
