@@ -304,7 +304,9 @@ class FilmGridAdapter(
     }
 
     private var watchProgress: Map<String, Int> = emptyMap()
-    private var progressStamp = 0
+    private var progressStamp = -1L
+    private var prefetchedTo = -1
+    private val prefetchedStrips = HashSet<String>()
 
     class HeaderHolder(val text: TextView) : RecyclerView.ViewHolder(text) {
         var boundRowId: String? = null
@@ -394,21 +396,10 @@ class FilmGridAdapter(
 
     private fun refreshWatchProgress() {
         if (isInner) return
-        val next = runCatching {
-            Prefs.history.associate { item ->
-                val sec = Prefs.position(item.epUrl)
-                val pct = when {
-                    Prefs.finished(item.epUrl) -> 100
-                    sec > 0 -> ((sec / 2400f) * 100).toInt().coerceIn(15, 92)
-                    else -> 30
-                }
-                item.filmUrl to pct
-            }
-        }.getOrDefault(emptyMap())
-        if (next != watchProgress) {
-            watchProgress = next
-            progressStamp++
-        }
+        val ver = Prefs.watchProgressVersion
+        if (ver == progressStamp) return
+        watchProgress = runCatching { Prefs.watchProgressMap() }.getOrDefault(emptyMap())
+        progressStamp = ver
     }
 
     /** Cập nhật kích thước ô dải ngang sau khi đổi hướng / bề rộng mà không gọi notifyDataSetChanged() trên cả lưới. */
@@ -436,7 +427,7 @@ class FilmGridAdapter(
     }
 
     /** Cập nhật nhanh các ô trong dải ngang, dùng chung bản đồ watchProgress của adapter ngoài. */
-    private fun submitInner(list: List<GridRow>, sharedProgress: Map<String, Int>, sharedStamp: Int) {
+    private fun submitInner(list: List<GridRow>, sharedProgress: Map<String, Int>, sharedStamp: Long) {
         val oldProgress = watchProgress
         val oldStamp = progressStamp
         watchProgress = sharedProgress
@@ -444,19 +435,24 @@ class FilmGridAdapter(
         applyDiff(list, oldProgress, oldStamp)
     }
 
-    private fun applyDiff(list: List<GridRow>, oldProgress: Map<String, Int>, oldStamp: Int) {
+    private fun applyDiff(list: List<GridRow>, oldProgress: Map<String, Int>, oldStamp: Long) {
         if (rows.isEmpty() && list.isEmpty()) return
         if (rows.isEmpty()) {
+            prefetchedTo = -1
+            prefetchedStrips.clear()
             rows.addAll(list)
             notifyItemRangeInserted(0, list.size)
             return
         }
         if (list.isEmpty()) {
+            prefetchedTo = -1
+            prefetchedStrips.clear()
             val n = rows.size
             rows.clear()
             notifyItemRangeRemoved(0, n)
             return
         }
+        if (rowId(rows[0]) != rowId(list[0])) prefetchedTo = -1
         val old = ArrayList(rows)
         val newProgress = watchProgress
         val newStamp = progressStamp
@@ -515,6 +511,7 @@ class FilmGridAdapter(
     /** Thay các hàng từ vị trí from tới cuối bằng list (hàng phía trên giữ nguyên — tiêu điểm đang đứng không nhảy). */
     fun replaceTail(from: Int, list: List<GridRow>) {
         val safeFrom = from.coerceIn(0, rows.size)
+        prefetchedTo = minOf(prefetchedTo, safeFrom - 1)
         val removed = rows.size - safeFrom
         if (removed > 0) {
             rows.subList(safeFrom, rows.size).clear()
@@ -786,7 +783,7 @@ class FilmGridAdapter(
         val now = nowSec()
         h.abbr.text = c.name
         h.abbr.visibility = if (c.logo == null) View.VISIBLE else View.INVISIBLE
-        ImageLoader.load(h.logo, c.logo, 160)
+        ImageLoader.load(h.logo, c.logo, 160, keepAlpha = true)
         h.name.text = if (c.num.isEmpty()) c.name else SpannableString("${c.num}  ${c.name}").apply {
             setSpan(ForegroundColorSpan(0xFF8D959E.toInt()), 0, c.num.length, 0)
         }
@@ -847,6 +844,7 @@ class FilmGridAdapter(
         h.list.onLeftBoundary = onStripLeftBoundary
         val switchedKey = h.key != null && h.key != row.key
         if (switchedKey) saveStrip(h)
+        if (h.key != row.key) h.inner.prefetchedTo = -1
         val widthChanged = h.inner.cellWidth != stripCellWidth
         h.inner.cellWidth = stripCellWidth
         h.inner.submitInner(row.cells, watchProgress, progressStamp)
@@ -858,6 +856,7 @@ class FilmGridAdapter(
             if (state != null) h.list.layoutManager?.onRestoreInstanceState(state) else h.list.scrollToPosition(0)
         }
         h.key = row.key
+        prefetchNextStrip(position)
         val requested = stripFocus?.takeIf { it.first == row.key }
         if (requested != null) {
             stripFocus = null
@@ -983,6 +982,7 @@ class FilmGridAdapter(
                 h.more.visibility = View.GONE
                 val imgW = if (cellWidth > 0) cellWidth.coerceIn(180, 400) else 320
                 ImageLoader.load(h.poster, f.poster, imgW)
+                prefetchUpcomingFilms(position, imgW)
             }
         }
         if (position == focusPosition) {
@@ -990,6 +990,48 @@ class FilmGridAdapter(
             holder.itemView.post { holder.itemView.focusForRemote() }
         }
         if (!isInner && position >= rows.size - spanCount * 2) holder.itemView.post(onNearEnd)
+    }
+
+    private fun prefetchUpcomingFilms(position: Int, imgW: Int) {
+        val end = minOf(rows.lastIndex, position + PREFETCH_AHEAD)
+        val start = maxOf(position + 1, prefetchedTo + 1)
+        if (start > end) return
+        prefetchedTo = end
+        var urls: ArrayList<String>? = null
+        for (i in start..end) {
+            val poster = (rows[i] as? FilmRow)?.film?.poster
+            if (!poster.isNullOrBlank()) {
+                if (urls == null) urls = ArrayList(end - start + 1)
+                urls.add(poster)
+            }
+        }
+        if (urls != null) ImageLoader.prefetch(urls, imgW)
+    }
+
+    private fun prefetchNextStrip(position: Int) {
+        if (isInner) return
+        val limit = minOf(rows.lastIndex, position + 4)
+        for (i in (position + 1)..limit) {
+            val next = rows[i] as? StripRow ?: continue
+            var urls: ArrayList<String>? = null
+            for (cell in next.cells) {
+                val poster = (cell as? FilmRow)?.film?.poster
+                if (!poster.isNullOrBlank()) {
+                    if (urls == null) urls = ArrayList(PREFETCH_AHEAD)
+                    urls.add(poster)
+                    if (urls.size >= PREFETCH_AHEAD) break
+                }
+            }
+            if (urls != null) {
+                val tag = "${next.key}|${urls[0]}"
+                if (prefetchedStrips.size >= 64) prefetchedStrips.clear()
+                if (prefetchedStrips.add(tag)) {
+                    val imgW = if (stripCellWidth > 0) stripCellWidth.coerceIn(180, 400) else 320
+                    ImageLoader.prefetch(urls, imgW)
+                }
+            }
+            break
+        }
     }
 
     private companion object {
@@ -1002,6 +1044,7 @@ class FilmGridAdapter(
         const val TYPE_HEADER_MORE = 6
         const val TYPE_MORE_TILE = 7
         const val TYPE_CHANNEL = 8
+        const val PREFETCH_AHEAD = 4
 
         val PAYLOAD_STRIP = Any()
         val PAYLOAD_PROGRESS = Any()

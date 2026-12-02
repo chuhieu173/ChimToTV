@@ -1392,7 +1392,17 @@ class MainActivity : BaseActivity() {
                     r.getOrNull()?.let { run.shown = showSnapshot(run.t, it, first = true) }
                 }
             }
-            background({ HomeFeed.load(plan) }) { r ->
+            background({
+                HomeFeed.loadProgressive(plan) { partial ->
+                    mainHandler.post {
+                        if (run.t != token || run.fresh || isFinishing || isDestroyed) return@post
+                        if (showSnapshot(run.t, partial, first = !run.shown, progressive = true)) {
+                            run.shown = true
+                            debugFeed(run, "cập nhật dần")
+                        }
+                    }
+                }
+            }) { r ->
                 if (run.t != token) return@background
                 run.fresh = true
                 debugFeed(run, "tải xong")
@@ -1429,7 +1439,7 @@ class MainActivity : BaseActivity() {
     }
 
     /** Hiện một lần dựng trang chủ tổng hợp; first = chọn ô đầu / pendingFocus. false nếu không có gì. */
-    private fun showSnapshot(t: Int, snap: HomeFeed.Snapshot, first: Boolean): Boolean {
+    private fun showSnapshot(t: Int, snap: HomeFeed.Snapshot, first: Boolean, progressive: Boolean = false): Boolean {
         feedSnap = snap
         nextUrl = null
         autoFresh = snap.fresh
@@ -1451,7 +1461,7 @@ class MainActivity : BaseActivity() {
         val body = feedRows(snap)
         val headNow = headRows()
         if (body.isEmpty() && headNow.isEmpty()) {
-            if (!snap.fromCache) status.message("Không tải được phim từ nguồn nào.\n${snap.note}", ::showHome)
+            if (!snap.fromCache && !progressive) status.message("Không tải được phim từ nguồn nào.\n${snap.note}", ::showHome)
             return false
         }
         status.hide()
@@ -1464,7 +1474,7 @@ class MainActivity : BaseActivity() {
         gridAdapter.submit(rows, focusFirst = first && explicitFocus == null && !navOpen)
         if (explicitFocus != null) focusKeyAfterSubmit(explicitFocus)
         seedHero(rows)
-        if (!snap.fromCache) Follows.check(this, done = ::onFollowsChecked)
+        if (!snap.fromCache && !progressive) Follows.check(this, done = ::onFollowsChecked)
         return true
     }
 

@@ -29,7 +29,7 @@ import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.max
 
 class DetailActivity : BaseActivity() {
-    // TODO(merge): override val touchBackSlotId = R.id.touchBackSlot
+    override val touchBackSlotId = R.id.touchBackSlot
 
     companion object {
         private const val BACKDROP_IMAGE_ALPHA = 105

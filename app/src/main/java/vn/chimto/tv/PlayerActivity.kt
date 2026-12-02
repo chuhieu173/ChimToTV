@@ -326,7 +326,7 @@ class PlayerActivity : BaseActivity() {
 
     private fun ensureWebView(): WebView {
         webView?.let { return it }
-        // TODO(merge): AppProxy.ensureWebViewProxy()
+        AppProxy.ensureWebViewProxy()
         val w = WebView(this)
         webHost.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         webView = w

@@ -29,7 +29,7 @@ import kotlin.math.max
  * sẵn kênh. Cùng cách chạy với màn Truyền hình của bản Legacy (CBTVViewController).
  */
 class TvActivity : BaseActivity() {
-    // TODO(merge): override val touchBackSlotId = R.id.touchBackSlot
+    override val touchBackSlotId = R.id.touchBackSlot
 
     companion object {
         private const val FAV = -2L
@@ -513,7 +513,7 @@ class TvActivity : BaseActivity() {
                 setSpan(android.text.style.StyleSpan(android.graphics.Typeface.NORMAL), 0, c.num.length, 0)
             }
             h.star.visibility = if (Iptv.isFavorite(c)) View.VISIBLE else View.INVISIBLE
-            ImageLoader.load(h.logo, c.logo, 160)
+            ImageLoader.load(h.logo, c.logo, 160, keepAlpha = true)
             h.abbr.visibility = if (c.logo == null) View.VISIBLE else View.INVISIBLE
             var frac = -1.0
             val ms = c.match(now)

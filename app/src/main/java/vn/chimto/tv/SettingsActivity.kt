@@ -14,7 +14,7 @@ import android.widget.TextView
 import android.widget.Toast
 
 class SettingsActivity : BaseActivity() {
-    // TODO(merge): override val touchBackSlotId = R.id.touchBackSlot
+    override val touchBackSlotId = R.id.touchBackSlot
 
     companion object {
         const val CONTACT_URL = "https://t.me/tivikit"
