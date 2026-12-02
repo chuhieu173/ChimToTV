@@ -2,16 +2,20 @@ package vn.chimto.tv
 
 import android.content.res.Configuration
 import android.os.Bundle
+import android.text.TextUtils
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
 class SettingsActivity : BaseActivity() {
+    // TODO(merge): override val touchBackSlotId = R.id.touchBackSlot
+
     companion object {
         const val CONTACT_URL = "https://t.me/tivikit"
 
@@ -25,10 +29,32 @@ class SettingsActivity : BaseActivity() {
         const val EXTRA_PROFILES_ONLY = "profiles_only"
     }
 
+    private data class Category(val key: String, val label: String, val sectionId: Int)
+
+    private val categories = listOf(
+        Category("profiles", "Người xem", R.id.secProfiles),
+        Category("home", "Trang chủ", R.id.secHome),
+        Category("sites", "Trang phim", R.id.secSites),
+        Category("playback", "Phát video", R.id.secPlayback),
+        Category("network", "Mạng & Proxy", R.id.secNetwork),
+        Category("data", "Dữ liệu & Thông tin", R.id.secData),
+    )
+
+    private lateinit var settingsNav: View
+    private lateinit var settingsNavList: LinearLayout
+    private lateinit var settingsTabsScroll: View
+    private lateinit var settingsTabsRow: LinearLayout
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var settingsBody: LinearLayout
+    private val navItems = ArrayList<TextView>()
+    private val tabItems = ArrayList<TextView>()
+    private var activeCategory = 0
+    private var profilesOnlyMode = false
+
     private lateinit var url: EditText
     private lateinit var result: TextView
-    private lateinit var recent: LinearLayout
-    private lateinit var profileRow: LinearLayout
+    private lateinit var recent: FlowRow
+    private lateinit var profileRow: FlowRow
     private lateinit var serverBtn: TextView
     private var testToken = 0
 
@@ -48,10 +74,34 @@ class SettingsActivity : BaseActivity() {
         applyLayout() // điện thoại xoay ngang / dọc
     }
 
-    /** Điện thoại cầm dọc: lề nhỏ, các ô proxy xếp dọc (hàng nút tự xuống dòng — FlowRow). */
+    /** Cho phép nút chữ dài xuống tối đa 2 dòng để không bao giờ tràn hoặc bị cắt mất chữ khỏi thẻ. */
+    private fun applyButtonWrap(v: View) {
+        if (v is TextView && v !is EditText && v.isClickable && v.isFocusable) {
+            v.setSingleLine(false)
+            v.maxLines = 2
+            v.ellipsize = TextUtils.TruncateAt.END
+        }
+        if (v is ViewGroup) for (i in 0 until v.childCount) applyButtonWrap(v.getChildAt(i))
+    }
+
+    /**
+     * TV / ngang: 2 cột (rail mục bên trái 220dp + khung chi tiết bên phải). Điện thoại cầm dọc: dải pill chọn mục ở trên,
+     * khung chi tiết rộng cả màn, các ô proxy xếp dọc.
+     */
     private fun applyLayout() {
         val narrow = Screen.narrow(this)
-        findViewById<View>(R.id.settingsBody).padH(dp(if (narrow) 16 else 48))
+        findViewById<View>(R.id.settingsHeader).padH(
+            dp(if (narrow) 16 else 36),
+            top = dp(if (narrow) 10 else 20),
+        )
+        settingsNav.visibility = if (!narrow && !profilesOnlyMode) View.VISIBLE else View.GONE
+        settingsTabsScroll.visibility = if (narrow && !profilesOnlyMode) View.VISIBLE else View.GONE
+        settingsBody.setPaddingRelative(
+            dp(if (narrow) 16 else if (profilesOnlyMode) 36 else 24),
+            dp(4),
+            dp(if (narrow) 16 else 36),
+            dp(32),
+        )
         for (id in intArrayOf(R.id.proxyRow1, R.id.proxyRow2)) {
             val row = findViewById<LinearLayout>(id)
             row.orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
@@ -68,25 +118,88 @@ class SettingsActivity : BaseActivity() {
             }
             row.requestLayout()
         }
-        // Nút chữ dài (vd «Server ưu tiên (…): …»): màn hẹp cho xuống 2 dòng thay vì cắt «…»
-        fun walk(v: View) {
-            if (v is TextView && v !is EditText && v.isClickable && v.isFocusable) {
-                if (narrow) {
-                    v.setSingleLine(false)
-                    v.maxLines = 2
-                } else {
-                    v.setSingleLine(true)
+        applyButtonWrap(settingsBody)
+    }
+
+    /** Dựng 6 mục cho rail trái (TV) và thanh pill trên (điện thoại dọc). */
+    private fun setupCategories() {
+        val inflater = LayoutInflater.from(this)
+        settingsNavList.removeAllViews()
+        settingsTabsRow.removeAllViews()
+        navItems.clear()
+        tabItems.clear()
+
+        for (i in categories.indices) {
+            val cat = categories[i]
+            val nav = (inflater.inflate(R.layout.item_menu, settingsNavList, false) as TextView).apply {
+                id = View.generateViewId()
+                text = cat.label
+                setOnFocusChangeListener { _, hasFocus ->
+                    if (hasFocus && activeCategory != i) selectCategory(i, focusDetail = false)
+                }
+                setOnClickListener {
+                    selectCategory(i, focusDetail = true)
                 }
             }
-            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            settingsNavList.addView(nav)
+            navItems += nav
+
+            val tab = (inflater.inflate(R.layout.item_pill, settingsTabsRow, false) as TextView).apply {
+                text = cat.label
+                setOnClickListener { selectCategory(i, focusDetail = false) }
+            }
+            settingsTabsRow.addView(tab)
+            tabItems += tab
         }
-        walk(findViewById(R.id.settingsBody))
+
+        // Khoá biên trên / dưới của rail trái để ▲ / ▼ không nhảy lạc sang khung phải
+        if (navItems.isNotEmpty()) {
+            navItems.first().nextFocusUpId = navItems.first().id
+            navItems.last().nextFocusDownId = navItems.last().id
+        }
+    }
+
+    private fun selectCategory(index: Int, focusDetail: Boolean) {
+        val idx = index.coerceIn(0, categories.lastIndex)
+        activeCategory = idx
+        for (i in categories.indices) {
+            val active = i == idx
+            findViewById<View>(categories[i].sectionId).visibility = if (active) View.VISIBLE else View.GONE
+            navItems.getOrNull(i)?.isActivated = active
+            tabItems.getOrNull(i)?.apply {
+                isSelected = active
+                isActivated = active
+            }
+        }
+        settingsScroll.scrollTo(0, 0)
+        if (focusDetail) {
+            val sec = findViewById<ViewGroup>(categories[idx].sectionId)
+            sec.post { firstFocusableIn(sec)?.focusForRemote() }
+        }
+    }
+
+    private fun firstFocusableIn(v: View): View? {
+        if (v.visibility != View.VISIBLE) return null
+        if (v.isFocusable && v !is ViewGroup) return v
+        if (v is ViewGroup) {
+            for (i in 0 until v.childCount) {
+                firstFocusableIn(v.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
-        applyLayout()
+        settingsNav = findViewById(R.id.settingsNav)
+        settingsNavList = findViewById(R.id.settingsNavList)
+        settingsTabsScroll = findViewById(R.id.settingsTabsScroll)
+        settingsTabsRow = findViewById(R.id.settingsTabsRow)
+        settingsScroll = findViewById(R.id.settingsScroll)
+        settingsBody = findViewById(R.id.settingsBody)
+        setupCategories()
+
         url = findViewById(R.id.url)
         result = findViewById(R.id.testResult)
         recent = findViewById(R.id.recent)
@@ -337,22 +450,35 @@ class SettingsActivity : BaseActivity() {
             "${getString(R.string.app_name)} $version — xem phim từ trang web trên tivi bằng remote / bàn phím."
         showSites()
         setupProxy()
+
         if (intent.getBooleanExtra(EXTRA_PROFILES_ONLY, false)) profilesOnly()
-        if (intent.getStringExtra(EXTRA_SECTION) == "profiles") {
+        val reqSection = intent.getStringExtra(EXTRA_SECTION)
+        val initialIdx = categories.indexOfFirst { it.key == reqSection }.coerceAtLeast(0)
+        selectCategory(if (profilesOnlyMode) 0 else initialIdx, focusDetail = false)
+        applyLayout()
+
+        // Tiêu điểm ban đầu: vào Người xem khi mở từ ProfilePicker; mặc định đứng gọn ở mục đầu rail trái trên TV
+        if (profilesOnlyMode || reqSection == "profiles") {
             val i = Prefs.profiles.indexOfFirst { it.id == Prefs.profileId }.coerceAtLeast(0)
-            profileRow.getChildAt(i)?.requestFocus()
+            profileRow.getChildAt(i)?.post { profileRow.getChildAt(i)?.focusForRemote() }
+        } else if (!Screen.narrow(this)) {
+            navItems.getOrNull(initialIdx)?.let { v -> v.post { v.focusForRemote() } }
         } else {
-            url.requestFocus()
+            val sec = findViewById<ViewGroup>(categories[initialIdx].sectionId)
+            sec.post { firstFocusableIn(sec)?.focusForRemote() }
         }
     }
 
-    /** Ẩn mọi phần sau mục Người xem (và nút Đồng bộ) — xem EXTRA_PROFILES_ONLY. */
+    /** Ẩn mọi phần sau mục Người xem (và nút Đồng bộ, thanh chọn mục) — xem EXTRA_PROFILES_ONLY. */
     private fun profilesOnly() {
-        val body = findViewById<LinearLayout>(R.id.settingsBody)
-        (body.getChildAt(0) as? TextView)?.text = "Người xem"
+        profilesOnlyMode = true
+        findViewById<TextView>(R.id.settingsTitle).text = "Người xem"
         findViewById<View>(R.id.btnSync).visibility = View.GONE
-        val end = body.indexOfChild(findViewById(R.id.cardProfiles))
-        for (i in end + 1 until body.childCount) body.getChildAt(i).visibility = View.GONE
+        settingsNav.visibility = View.GONE
+        settingsTabsScroll.visibility = View.GONE
+        for (i in 1 until categories.size) {
+            findViewById<View>(categories[i].sectionId).visibility = View.GONE
+        }
     }
 
     // ---- Người xem (xem Prefs.Profile, ProfileUi) ----
@@ -386,6 +512,7 @@ class SettingsActivity : BaseActivity() {
             ProfileUi.showOn(b, p)
             b.isActivated = p.id == Prefs.profileId
             b.setOnClickListener { ProfileUi.manage(this, p) { reopenAtProfiles() } }
+            applyButtonWrap(b)
             profileRow.addView(b)
         }
     }
@@ -650,6 +777,7 @@ class SettingsActivity : BaseActivity() {
                 url.setText(u)
                 save()
             }
+            applyButtonWrap(b)
             recent.addView(b)
         }
         // Trang mẫu đã xoá khỏi danh sách (vd phimmois.fun): thêm lại một chạm
@@ -663,12 +791,14 @@ class SettingsActivity : BaseActivity() {
                 recent.getChildAt(Prefs.sites.indexOf(u))?.requestFocus()
                 toast("Đã thêm lại ${Site.hostOf(u)} vào danh sách trang phim.")
             }
+            applyButtonWrap(b)
             recent.addView(b)
         }
         // Dán một lần nhiều trang (như thêm danh sách kênh Truyền hình)
         val add = inflater.inflate(R.layout.item_button, recent, false) as TextView
         add.text = "＋ Thêm nhiều trang…"
         add.setOnClickListener { addSitesDialog() }
+        applyButtonWrap(add)
         recent.addView(add)
     }
 

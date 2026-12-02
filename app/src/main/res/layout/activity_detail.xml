@@ -2,13 +2,13 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg">
+    android:clipChildren="true">
 
+    <!-- imageAlpha set in DetailActivity (avoids GPU offscreen alpha layer) -->
     <ImageView
         android:id="@+id/backdrop"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:alpha="0.42"
         android:scaleType="centerCrop" />
 
     <View
@@ -20,25 +20,25 @@
         android:id="@+id/body"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:clipChildren="false"
+        android:clipChildren="true"
         android:clipToPadding="false"
         android:orientation="vertical"
-        android:paddingStart="36dp"
+        android:paddingStart="44dp"
         android:paddingTop="24dp"
-        android:paddingEnd="36dp">
+        android:paddingEnd="44dp">
 
+        <!-- Compact Cinema Hero Header (~180dp on TV 960x540dp) -->
         <LinearLayout
             android:id="@+id/headRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:clipChildren="false"
-            android:clipToPadding="false"
+            android:clipChildren="true"
             android:orientation="horizontal">
 
             <ImageView
                 android:id="@+id/poster"
-                android:layout_width="124dp"
-                android:layout_height="186dp"
+                android:layout_width="112dp"
+                android:layout_height="168dp"
                 android:background="@color/surface2"
                 android:scaleType="centerCrop" />
 
@@ -46,36 +46,52 @@
                 android:id="@+id/infoCol"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="24dp"
+                android:layout_marginStart="22dp"
                 android:layout_weight="1"
-                android:clipChildren="false"
-                android:clipToPadding="false"
+                android:clipChildren="true"
                 android:orientation="vertical">
 
-                <TextView
-                    android:id="@+id/title"
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:maxLines="2"
-                    android:textColor="@color/text"
-                    android:textSize="26sp"
-                    android:textStyle="bold" />
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:id="@+id/title"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:textColor="@color/text"
+                        android:textSize="24sp"
+                        android:textStyle="bold" />
+
+                    <!-- Inline slot for BaseActivity touch-back pill (zero title overlap) -->
+                    <FrameLayout
+                        android:id="@+id/touchBackSlot"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp" />
+                </LinearLayout>
 
                 <TextView
                     android:id="@+id/other"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
+                    android:ellipsize="end"
                     android:singleLine="true"
                     android:textColor="@color/text_dim"
-                    android:textSize="14sp" />
+                    android:textSize="13sp" />
 
                 <TextView
                     android:id="@+id/info"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
+                    android:layout_marginTop="3dp"
+                    android:ellipsize="end"
                     android:singleLine="true"
                     android:textColor="@color/editorial_gold"
                     android:textSize="13sp"
@@ -85,13 +101,13 @@
                     android:id="@+id/desc"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
+                    android:layout_marginTop="5dp"
                     android:clickable="true"
                     android:ellipsize="end"
                     android:focusable="false"
-                    android:maxLines="3"
+                    android:maxLines="2"
                     android:textColor="@color/text_dim"
-                    android:textSize="14sp" />
+                    android:textSize="13.5sp" />
 
                 <TextView
                     android:id="@+id/descMore"
@@ -99,33 +115,33 @@
                     android:layout_height="wrap_content"
                     android:clickable="true"
                     android:focusable="false"
-                    android:paddingTop="4dp"
-                    android:paddingBottom="2dp"
-                    android:text="Xem thêm"
+                    android:paddingTop="3dp"
+                    android:paddingBottom="1dp"
+                    android:text="Xem nội dung ›"
                     android:textColor="@color/editorial_gold"
-                    android:textSize="13sp"
+                    android:textSize="12.5sp"
                     android:textStyle="bold"
                     android:visibility="gone" />
 
-                <!-- Cuộn ngang khi nhiều nút không vừa màn hình; điện thoại cầm dọc: chuyển xuống dưới poster, rộng cả màn -->
+                <!-- Primary Action Bar: max 4-5 compact actions; cleanly contained -->
                 <HorizontalScrollView
                     android:id="@+id/btnScroll"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="14dp"
-                    android:clipChildren="false"
+                    android:layout_marginTop="10dp"
+                    android:clipChildren="true"
                     android:clipToPadding="false"
-                    android:fadingEdgeLength="28dp"
+                    android:paddingStart="4dp"
                     android:paddingTop="4dp"
+                    android:paddingEnd="24dp"
                     android:paddingBottom="4dp"
-                    android:requiresFadingEdge="horizontal"
                     android:scrollbars="none">
 
                     <LinearLayout
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:clipChildren="false"
-                        android:clipToPadding="false"
+                        android:clipChildren="true"
+                        android:gravity="center_vertical"
                         android:orientation="horizontal">
 
                         <TextView
@@ -146,27 +162,6 @@
                             android:nextFocusUp="@id/btnFirst"
                             android:visibility="gone" />
 
-                        <!-- Trang chủ tổng hợp: phim có ở nhiều nguồn → đổi nguồn (đứng gần nút xem cho dễ thấy) -->
-                        <TextView
-                            android:id="@+id/btnSource"
-                            style="@style/TvButton"
-                            android:nextFocusUp="@id/btnSource"
-                            android:visibility="gone" />
-
-                        <!-- Phim bộ: nhảy xuống các hàng «Phim liên quan» ở cuối danh sách tập -->
-                        <TextView
-                            android:id="@+id/btnRelated"
-                            style="@style/TvButton"
-                            android:nextFocusUp="@id/btnRelated"
-                            android:text="Liên quan ▼"
-                            android:visibility="gone" />
-
-                        <TextView
-                            android:id="@+id/btnOrder"
-                            style="@style/TvButton"
-                            android:nextFocusUp="@id/btnOrder"
-                            android:visibility="gone" />
-
                         <TextView
                             android:id="@+id/btnFollow"
                             style="@style/TvButton"
@@ -174,28 +169,36 @@
                             android:visibility="gone" />
 
                         <TextView
-                            android:id="@+id/btnJump"
+                            android:id="@+id/btnSource"
                             style="@style/TvButton"
-                            android:nextFocusUp="@id/btnJump"
-                            android:text="Đến tập…"
+                            android:nextFocusUp="@id/btnSource"
                             android:visibility="gone" />
 
                         <TextView
+                            android:id="@+id/btnMore"
+                            style="@style/TvButton"
+                            android:layout_marginEnd="0dp"
+                            android:nextFocusUp="@id/btnMore"
+                            android:text="⋮ Khác" />
+
+                        <!-- Legacy ID kept GONE so any external lookup remains safe; action lives in btnMore -->
+                        <TextView
                             android:id="@+id/btnWeb"
                             style="@style/TvButton"
-                            android:nextFocusUp="@id/btnWeb"
-                            android:text="Mở Web" />
+                            android:text="Mở Web"
+                            android:visibility="gone" />
                     </LinearLayout>
                 </HorizontalScrollView>
             </LinearLayout>
         </LinearLayout>
 
+        <!-- Unified Episodes Toolbar Row -->
         <LinearLayout
+            android:id="@+id/epToolbar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
-            android:clipChildren="false"
-            android:clipToPadding="false"
+            android:clipChildren="true"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -203,18 +206,23 @@
                 android:id="@+id/epLabel"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="16dp"
+                android:layout_marginEnd="12dp"
+                android:singleLine="true"
                 android:textColor="@color/editorial_gold"
-                android:textSize="17sp"
+                android:textSize="16sp"
                 android:textStyle="bold" />
 
-            <!-- Bản phim: Việt Sub / Thuyết Minh… (trang chia tập theo server) -->
+            <!-- Bản phim: Việt Sub / Thuyết Minh… -->
             <HorizontalScrollView
-                android:layout_width="wrap_content"
+                android:id="@+id/groupScroll"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:clipChildren="false"
+                android:layout_weight="1"
+                android:clipChildren="true"
                 android:clipToPadding="false"
+                android:paddingStart="4dp"
                 android:paddingTop="3dp"
+                android:paddingEnd="16dp"
                 android:paddingBottom="3dp"
                 android:scrollbars="none">
 
@@ -222,22 +230,52 @@
                     android:id="@+id/groupRow"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:clipChildren="false"
-                    android:clipToPadding="false"
+                    android:clipChildren="true"
                     android:orientation="horizontal" />
             </HorizontalScrollView>
+
+            <!-- Compact episode utilities on TV right edge (moved below on narrow phone) -->
+            <LinearLayout
+                android:id="@+id/epTools"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:clipChildren="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/btnOrder"
+                    style="@style/TvPillChip"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/btnJump"
+                    style="@style/TvPillChip"
+                    android:text="# Đến tập"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/btnRelated"
+                    style="@style/TvPillChip"
+                    android:layout_marginEnd="0dp"
+                    android:text="Liên quan ▼"
+                    android:visibility="gone" />
+            </LinearLayout>
         </LinearLayout>
 
-        <!-- Dải chip chia nhóm 50 tập (Phim4k style) -->
+        <!-- Dải chip chia nhóm 50 tập -->
         <HorizontalScrollView
             android:id="@+id/rangeScroll"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:clipChildren="false"
+            android:layout_marginTop="4dp"
+            android:clipChildren="true"
             android:clipToPadding="false"
-            android:paddingTop="2dp"
-            android:paddingBottom="2dp"
+            android:paddingStart="4dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="3dp"
             android:scrollbars="none"
             android:visibility="gone">
 
@@ -245,16 +283,17 @@
                 android:id="@+id/rangeRow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:clipChildren="false"
-                android:clipToPadding="false"
+                android:clipChildren="true"
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
+        <!-- Contained Episode & Related Stage: parent clips strictly, RV padding absorbs 1.04x focus zoom -->
         <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_marginTop="4dp"
-            android:layout_weight="1">
+            android:layout_weight="1"
+            android:clipChildren="true">
 
             <androidx.recyclerview.widget.RecyclerView
                 android:id="@+id/episodes"
@@ -262,8 +301,10 @@
                 android:layout_height="match_parent"
                 android:clipChildren="false"
                 android:clipToPadding="false"
-                android:paddingTop="4dp"
-                android:paddingBottom="24dp" />
+                android:paddingStart="6dp"
+                android:paddingTop="8dp"
+                android:paddingEnd="6dp"
+                android:paddingBottom="28dp" />
 
             <include
                 android:id="@+id/status"

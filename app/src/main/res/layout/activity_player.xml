@@ -2,12 +2,14 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/playerRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@android:color/black">
+    android:clipChildren="true">
 
-    <WebView
-        android:id="@+id/web"
+    <!-- Lazy WebView host: WebView is instantiated on demand ONLY when non-native playback needs it -->
+    <FrameLayout
+        android:id="@+id/webHost"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
@@ -76,10 +78,11 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:layout_marginStart="20dp"
-        android:layout_marginEnd="20dp"
-        android:layout_marginBottom="18dp"
+        android:layout_marginStart="24dp"
+        android:layout_marginEnd="24dp"
+        android:layout_marginBottom="20dp"
         android:background="@drawable/bg_osd"
+        android:clipChildren="true"
         android:elevation="8dp"
         android:orientation="vertical"
         android:paddingStart="24dp"
@@ -92,6 +95,7 @@
             android:id="@+id/osdTitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
             android:singleLine="true"
             android:textColor="@color/text"
             android:textSize="19sp"
@@ -147,24 +151,26 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:layout_marginStart="16dp"
-        android:layout_marginEnd="16dp"
-        android:layout_marginBottom="16dp"
+        android:layout_marginStart="24dp"
+        android:layout_marginEnd="24dp"
+        android:layout_marginBottom="20dp"
         android:background="@drawable/bg_osd"
         android:clickable="true"
+        android:clipChildren="true"
         android:elevation="8dp"
         android:orientation="vertical"
         android:paddingStart="18dp"
-        tools:ignore="KeyboardInaccessibleWidget"
         android:paddingTop="14dp"
         android:paddingEnd="18dp"
         android:paddingBottom="14dp"
-        android:visibility="invisible">
+        android:visibility="invisible"
+        tools:ignore="KeyboardInaccessibleWidget">
 
         <TextView
             android:id="@+id/touchTitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
             android:singleLine="true"
             android:textColor="@color/text"
             android:textSize="18sp"
@@ -204,49 +210,63 @@
                 android:textSize="15sp" />
         </LinearLayout>
 
-        <LinearLayout
+        <HorizontalScrollView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:gravity="center"
-            android:orientation="horizontal">
+            android:clipChildren="true"
+            android:clipToPadding="false"
+            android:fillViewport="true"
+            android:paddingStart="4dp"
+            android:paddingTop="2dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="2dp"
+            android:scrollbars="none">
 
-            <TextView
-                android:id="@+id/touchPrev"
-                style="@style/TouchButton"
-                android:text="|◀ Tập trước" />
+            <LinearLayout
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:clipChildren="true"
+                android:gravity="center"
+                android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/touchBack10"
-                style="@style/TouchButton"
-                android:text="◀◀ 10 giây" />
+                <TextView
+                    android:id="@+id/touchPrev"
+                    style="@style/TouchButton"
+                    android:text="|◀ Tập trước" />
 
-            <TextView
-                android:id="@+id/touchPlay"
-                style="@style/TouchButton"
-                android:minWidth="96dp"
-                android:text="Dừng" />
+                <TextView
+                    android:id="@+id/touchBack10"
+                    style="@style/TouchButton"
+                    android:text="◀◀ 10 giây" />
 
-            <TextView
-                android:id="@+id/touchFwd10"
-                style="@style/TouchButton"
-                android:text="10 giây ▶▶" />
+                <TextView
+                    android:id="@+id/touchPlay"
+                    style="@style/TouchButton"
+                    android:minWidth="96dp"
+                    android:text="Dừng" />
 
-            <TextView
-                android:id="@+id/touchNext"
-                style="@style/TouchButton"
-                android:text="Tập sau ▶|" />
+                <TextView
+                    android:id="@+id/touchFwd10"
+                    style="@style/TouchButton"
+                    android:text="10 giây ▶▶" />
 
-            <TextView
-                android:id="@+id/touchMenu"
-                style="@style/TouchButton"
-                android:text="Menu" />
+                <TextView
+                    android:id="@+id/touchNext"
+                    style="@style/TouchButton"
+                    android:text="Tập sau ▶|" />
 
-            <TextView
-                android:id="@+id/touchExit"
-                style="@style/TouchButton"
-                android:text="Thoát" />
-        </LinearLayout>
+                <TextView
+                    android:id="@+id/touchMenu"
+                    style="@style/TouchButton"
+                    android:text="Menu" />
+
+                <TextView
+                    android:id="@+id/touchExit"
+                    style="@style/TouchButton"
+                    android:text="Thoát" />
+            </LinearLayout>
+        </HorizontalScrollView>
     </LinearLayout>
 
     <LinearLayout
@@ -254,12 +274,12 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"
-        android:layout_marginStart="20dp"
-        android:layout_marginEnd="20dp"
-        android:layout_marginBottom="16dp"
+        android:layout_marginStart="24dp"
+        android:layout_marginEnd="24dp"
+        android:layout_marginBottom="20dp"
         android:background="@drawable/bg_osd"
-        android:clipChildren="false"
-        android:clipToPadding="false"
+        android:clipChildren="true"
+        android:clipToPadding="true"
         android:elevation="10dp"
         android:orientation="vertical"
         android:paddingStart="24dp"
@@ -272,6 +292,7 @@
             android:id="@+id/panelTitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:ellipsize="end"
             android:singleLine="true"
             android:textColor="@color/text"
             android:textSize="18sp"
@@ -292,16 +313,19 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:clipChildren="false"
+            android:clipChildren="true"
             android:clipToPadding="false"
+            android:paddingStart="4dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="4dp"
             android:scrollbars="none">
 
             <LinearLayout
                 android:id="@+id/groupRow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:clipChildren="false"
-                android:clipToPadding="false"
+                android:clipChildren="true"
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
@@ -319,16 +343,19 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:clipChildren="false"
+            android:clipChildren="true"
             android:clipToPadding="false"
+            android:paddingStart="4dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="4dp"
             android:scrollbars="none">
 
             <LinearLayout
                 android:id="@+id/serverRow"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:clipChildren="false"
-                android:clipToPadding="false"
+                android:clipChildren="true"
                 android:orientation="horizontal" />
         </HorizontalScrollView>
 
@@ -336,15 +363,18 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
-            android:clipChildren="false"
+            android:clipChildren="true"
             android:clipToPadding="false"
+            android:paddingStart="4dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="4dp"
             android:scrollbars="none">
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:clipChildren="false"
-                android:clipToPadding="false"
+                android:clipChildren="true"
                 android:orientation="horizontal">
 
                 <TextView
@@ -435,15 +465,18 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:clipChildren="false"
+            android:clipChildren="true"
             android:clipToPadding="false"
+            android:paddingStart="4dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="4dp"
             android:scrollbars="none">
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:clipChildren="false"
-                android:clipToPadding="false"
+                android:clipChildren="true"
                 android:orientation="horizontal">
 
                 <TextView
@@ -483,7 +516,8 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|end"
-        android:layout_margin="24dp"
+        android:layout_marginTop="20dp"
+        android:layout_marginEnd="24dp"
         android:background="@drawable/bg_osd_notice"
         android:maxWidth="520dp"
         android:paddingStart="16dp"

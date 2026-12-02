@@ -6,7 +6,7 @@
     android:id="@+id/root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@android:color/black">
+    android:clipChildren="true">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -99,10 +99,10 @@
                 android:background="@drawable/bg_osd_top"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:paddingStart="28dp"
-                android:paddingTop="16dp"
-                android:paddingEnd="28dp"
-                android:paddingBottom="36dp">
+                android:paddingStart="36dp"
+                android:paddingTop="20dp"
+                android:paddingEnd="36dp"
+                android:paddingBottom="32dp">
 
                 <TextView
                     android:id="@+id/num"
@@ -153,10 +153,11 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="bottom"
                 android:background="@drawable/bg_osd"
+                android:clipChildren="true"
                 android:orientation="vertical"
-                android:paddingStart="28dp"
-                android:paddingTop="40dp"
-                android:paddingEnd="28dp"
+                android:paddingStart="36dp"
+                android:paddingTop="32dp"
+                android:paddingEnd="36dp"
                 android:paddingBottom="20dp">
 
                 <LinearLayout
@@ -206,67 +207,81 @@
                     android:max="1000"
                     android:progressDrawable="@drawable/progress_osd" />
 
-                <LinearLayout
-                    android:id="@+id/buttons"
+                <HorizontalScrollView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:clipChildren="true"
+                    android:clipToPadding="false"
+                    android:fillViewport="true"
+                    android:paddingStart="4dp"
+                    android:paddingTop="4dp"
+                    android:paddingEnd="24dp"
+                    android:paddingBottom="4dp"
+                    android:scrollbars="none">
 
-                    <TextView
-                        android:id="@+id/btnChannels"
-                        style="@style/TvButton"
-                        android:text="☰ Kênh" />
+                    <LinearLayout
+                        android:id="@+id/buttons"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:clipChildren="true"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
 
-                    <TextView
-                        android:id="@+id/btnPrev"
-                        style="@style/TvButton"
-                        android:text="« Kênh trước" />
+                        <TextView
+                            android:id="@+id/btnChannels"
+                            style="@style/TvButton"
+                            android:text="☰ Kênh" />
 
-                    <TextView
-                        android:id="@+id/btnPlay"
-                        style="@style/TvButton"
-                        android:text="Tạm dừng" />
+                        <TextView
+                            android:id="@+id/btnPrev"
+                            style="@style/TvButton"
+                            android:text="« Kênh trước" />
 
-                    <TextView
-                        android:id="@+id/btnNext"
-                        style="@style/TvButton"
-                        android:text="Kênh sau »" />
+                        <TextView
+                            android:id="@+id/btnPlay"
+                            style="@style/TvButton"
+                            android:text="Tạm dừng" />
 
-                    <TextView
-                        android:id="@+id/btnLive"
-                        style="@style/TvButton"
-                        android:text="Về trực tiếp"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnNext"
+                            style="@style/TvButton"
+                            android:text="Kênh sau »" />
 
-                    <TextView
-                        android:id="@+id/btnSource"
-                        style="@style/TvButton"
-                        android:text="Nguồn 1/1"
-                        android:visibility="gone" />
+                        <TextView
+                            android:id="@+id/btnLive"
+                            style="@style/TvButton"
+                            android:text="Về trực tiếp"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnGuide"
-                        style="@style/TvButton"
-                        android:text="Lịch" />
+                        <TextView
+                            android:id="@+id/btnSource"
+                            style="@style/TvButton"
+                            android:text="Nguồn 1/1"
+                            android:visibility="gone" />
 
-                    <TextView
-                        android:id="@+id/btnFav"
-                        style="@style/TvButton"
-                        android:text="☆" />
+                        <TextView
+                            android:id="@+id/btnGuide"
+                            style="@style/TvButton"
+                            android:text="Lịch" />
 
-                    <View
-                        android:layout_width="0dp"
-                        android:layout_height="1dp"
-                        android:layout_weight="1" />
+                        <TextView
+                            android:id="@+id/btnFav"
+                            style="@style/TvButton"
+                            android:text="☆" />
 
-                    <TextView
-                        android:id="@+id/btnClose"
-                        style="@style/TvButton"
-                        android:layout_marginEnd="0dp"
-                        android:text="✕ Đóng" />
-                </LinearLayout>
+                        <View
+                            android:layout_width="0dp"
+                            android:layout_height="1dp"
+                            android:layout_weight="1" />
+
+                        <TextView
+                            android:id="@+id/btnClose"
+                            style="@style/TvButton"
+                            android:layout_marginEnd="0dp"
+                            android:text="✕ Đóng" />
+                    </LinearLayout>
+                </HorizontalScrollView>
             </LinearLayout>
 
             <!-- Đang mở / lỗi -->

@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Outline
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -12,19 +13,28 @@ import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.recyclerview.widget.ConcatAdapter
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlin.math.max
 
 class DetailActivity : BaseActivity() {
+    // TODO(merge): override val touchBackSlotId = R.id.touchBackSlot
+
     companion object {
+        private const val BACKDROP_IMAGE_ALPHA = 105
+        private const val BACKDROP_MAX_WIDTH = 480
+
         /** links: các nguồn có cùng phim (trang chủ tổng hợp) — có từ 2 nguồn thì hiện nút «Nguồn: … ▾» để đổi. */
         fun intent(context: Context, film: Film, links: List<FeedItem> = emptyList()): Intent = Intent(context, DetailActivity::class.java)
             .putExtra("url", film.url).putExtra("title", film.title).putExtra("poster", film.poster)
@@ -32,11 +42,18 @@ class DetailActivity : BaseActivity() {
             .putStringArrayListExtra("alt_titles", ArrayList(links.map { it.title }))
             .putStringArrayListExtra("alt_labels", ArrayList(links.map { it.badge.orEmpty() }))
             .putStringArrayListExtra("alt_posters", ArrayList(links.map { it.poster.orEmpty() }))
+
+        private fun roundOutline(radiusPx: Float) = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+            }
+        }
     }
 
     private lateinit var url: String
     private lateinit var episodes: RecyclerView
     private lateinit var status: StatusView
+    private lateinit var backdropView: ImageView
     private lateinit var btnPlay: TextView
     private lateinit var btnLatest: TextView
     private lateinit var btnFirst: TextView
@@ -44,7 +61,11 @@ class DetailActivity : BaseActivity() {
     private lateinit var btnJump: TextView
     private lateinit var btnFollow: TextView
     private lateinit var btnRelated: TextView
+    private lateinit var btnMore: TextView
     private lateinit var epLabel: TextView
+    private lateinit var epToolbar: LinearLayout
+    private lateinit var epTools: LinearLayout
+    private lateinit var groupScroll: View
     private lateinit var groupRow: LinearLayout
     private lateinit var rangeScroll: View
     private lateinit var rangeRow: LinearLayout
@@ -52,7 +73,7 @@ class DetailActivity : BaseActivity() {
     private lateinit var descMore: TextView
     private var fullEpisodes: List<Episode> = emptyList()
     private var rangeIndex = 0
-    private var descExpanded = false
+    private var descTruncated = false
     private val chunkSize = 50
 
     private val adapter = EpisodeAdapter(::play)
@@ -81,6 +102,8 @@ class DetailActivity : BaseActivity() {
         url = intent.getStringExtra("url")!!
         episodes = findViewById(R.id.episodes)
         status = StatusView(findViewById(R.id.status))
+        backdropView = findViewById(R.id.backdrop)
+        backdropView.imageAlpha = BACKDROP_IMAGE_ALPHA
         btnPlay = findViewById(R.id.btnPlay)
         btnLatest = findViewById(R.id.btnLatest)
         btnFirst = findViewById(R.id.btnFirst)
@@ -88,36 +111,33 @@ class DetailActivity : BaseActivity() {
         btnJump = findViewById(R.id.btnJump)
         btnFollow = findViewById(R.id.btnFollow)
         btnRelated = findViewById(R.id.btnRelated)
+        btnMore = findViewById(R.id.btnMore)
         epLabel = findViewById(R.id.epLabel)
+        epToolbar = findViewById(R.id.epToolbar)
+        epTools = findViewById(R.id.epTools)
+        groupScroll = findViewById(R.id.groupScroll)
         groupRow = findViewById(R.id.groupRow)
         rangeScroll = findViewById(R.id.rangeScroll)
         rangeRow = findViewById(R.id.rangeRow)
         descView = findViewById(R.id.desc)
         descMore = findViewById(R.id.descMore)
-        val toggleDesc = {
-            descExpanded = !descExpanded
-            descView.maxLines = if (descExpanded) Int.MAX_VALUE else if (Screen.narrow(this)) 4 else 3
-            descMore.text = if (descExpanded) "Thu gọn" else "Xem thêm"
-        }
-        descView.setOnClickListener { toggleDesc() }
-        descMore.setOnClickListener { toggleDesc() }
+
+        val openSynopsis = { showSynopsisDialog() }
+        descView.setOnClickListener { if (!descView.text.isNullOrBlank()) openSynopsis() }
+        descMore.setOnClickListener { openSynopsis() }
+
         findViewById<View>(R.id.poster).apply {
             clipToOutline = true
-            val radius = dp(10).toFloat()
-            outlineProvider = object : android.view.ViewOutlineProvider() {
-                override fun getOutline(view: View, outline: android.graphics.Outline) {
-                    outline.setRoundRect(0, 0, view.width, view.height, radius)
-                }
-            }
+            outlineProvider = roundOutline(dp(10).toFloat())
         }
 
         findViewById<TextView>(R.id.title).text = intent.getStringExtra("title")
         intent.getStringExtra("poster")?.let {
             ImageLoader.load(findViewById(R.id.poster), it)
-            ImageLoader.load(findViewById(R.id.backdrop), it, maxWidth = 200)
+            ImageLoader.load(backdropView, it, maxWidth = BACKDROP_MAX_WIDTH)
         }
 
-        episodes.layoutManager = GridLayoutManager(this, 4).apply {
+        episodes.layoutManager = GridLayoutManager(this, 8).apply {
             spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
                 override fun getSpanSize(position: Int): Int {
                     val n = adapter.itemCount
@@ -137,9 +157,62 @@ class DetailActivity : BaseActivity() {
             showEpisodes()
         }
         btnJump.setOnClickListener { askEpisode() }
+        btnMore.setOnClickListener { showMoreActions() }
         findViewById<View>(R.id.btnWeb).setOnClickListener { startActivity(WebActivity.intent(this, url)) }
         showSources()
         load()
+    }
+
+    /** Hộp thoại đọc toàn bộ nội dung phim — không làm phình phần đầu che mất danh sách tập. */
+    private fun showSynopsisDialog() {
+        val text = detail?.description?.trim().orEmpty().ifEmpty { descView.text?.toString()?.trim().orEmpty() }
+        if (text.isEmpty()) return
+        val title = detail?.title ?: intent.getStringExtra("title") ?: "Nội dung phim"
+        val body = TextView(this).apply {
+            this.text = text
+            textSize = 16f
+            setTextColor(colorOf(R.color.text))
+            setLineSpacing(dp(4).toFloat(), 1.15f)
+            setPadding(dp(24), dp(14), dp(24), dp(10))
+        }
+        val scroll = ScrollView(this).apply {
+            isFocusable = true
+            addView(body)
+        }
+        val d = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(title)
+            .setView(scroll)
+            .setPositiveButton("Đóng", null)
+            .show()
+        d.getButton(AlertDialog.BUTTON_POSITIVE)?.focusForRemote()
+    }
+
+    /** Hộp «⋮ Khác»: các tác vụ phụ (Mở Web, nội dung đầy đủ, nhảy tập / thứ tự / liên quan) giữ thanh chính gọn gàng. */
+    private fun showMoreActions() {
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        if (descTruncated || !detail?.description.isNullOrBlank()) {
+            items += "Xem toàn bộ nội dung" to { showSynopsisDialog() }
+        }
+        val eps = group?.episodes.orEmpty()
+        if (eps.size > 1 && !isMovie) {
+            val orderLabel = if (ascending) "Đổi thứ tự tập: mới → cũ" else "Đổi thứ tự tập: cũ → mới"
+            items += orderLabel to {
+                ascending = !ascending
+                showEpisodes()
+            }
+        }
+        if (eps.size > 20 && !isMovie) {
+            items += "Đến tập số…" to { askEpisode() }
+        }
+        if (relatedRows.isNotEmpty() && !isMovie) {
+            items += "Phim liên quan ▼" to { jumpToRelated() }
+        }
+        items += "Mở trang Web" to { startActivity(WebActivity.intent(this, url)) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Tuỳ chọn")
+            .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
+            .setNegativeButton("Đóng", null)
+            .show()
     }
 
     /** Phim có ở nhiều nguồn (mở từ trang chủ tổng hợp): nút «Nguồn: <trang> ▾» → chọn nguồn khác (mở lại trang phim). */
@@ -182,8 +255,8 @@ class DetailActivity : BaseActivity() {
     }
 
     /**
-     * Ngang (TV, điện thoại xoay ngang): poster bên trái, chữ và hàng nút bên phải. Điện thoại cầm dọc: poster nhỏ, hàng
-     * nút xuống dưới rộng cả màn (cuộn ngang), lề nhỏ.
+     * Ngang (TV 960×540dp, điện thoại xoay ngang): lề overscan 44dp/24dp, poster gọn 112×168dp, hàng nút gọn bên phải,
+     * thanh tập + công cụ cùng 1 hàng. Điện thoại cầm dọc: poster nhỏ, hàng nút và công cụ tập xếp dòng riêng rộng cả màn.
      */
     private fun applyLayout() {
         val narrow = Screen.narrow(this)
@@ -191,14 +264,17 @@ class DetailActivity : BaseActivity() {
         val head = findViewById<View>(R.id.headRow)
         val info = findViewById<LinearLayout>(R.id.infoCol)
         val buttons = findViewById<View>(R.id.btnScroll)
-        body.padH(dp(if (narrow) 14 else 36), top = dp(if (narrow) 8 else 24)) // dọc: chỗ cho nút "‹ Quay lại" do BaseActivity chừa
+        val titleView = findViewById<TextView>(R.id.title)
+        body.padH(dp(if (narrow) 14 else 44), top = dp(if (narrow) 10 else 24))
         findViewById<View>(R.id.poster).layoutParams.apply {
-            width = dp(if (narrow) 96 else 124)
-            height = dp(if (narrow) 144 else 186)
+            width = dp(if (narrow) 90 else 112)
+            height = dp(if (narrow) 135 else 168)
         }
-        (info.layoutParams as LinearLayout.LayoutParams).marginStart = dp(if (narrow) 14 else 24)
-        findViewById<TextView>(R.id.title).textSize = if (narrow) 21f else 27f
-        findViewById<TextView>(R.id.desc).maxLines = if (descExpanded) Int.MAX_VALUE else if (narrow) 4 else 3
+        (info.layoutParams as LinearLayout.LayoutParams).marginStart = dp(if (narrow) 14 else 22)
+        titleView.textSize = if (narrow) 20f else 24f
+        titleView.maxLines = if (narrow) 2 else 1
+        descView.maxLines = if (narrow) 3 else 2
+
         val inInfo = buttons.parent === info
         if (narrow && inInfo) {
             info.removeView(buttons)
@@ -209,17 +285,40 @@ class DetailActivity : BaseActivity() {
         }
         (buttons.layoutParams as LinearLayout.LayoutParams).apply {
             width = LinearLayout.LayoutParams.MATCH_PARENT
-            topMargin = dp(if (narrow) 10 else 14)
+            topMargin = dp(if (narrow) 8 else 10)
+        }
+
+        // Thanh công cụ tập (Sắp xếp / Đến tập / Liên quan): TV nằm gọn bên phải epToolbar; màn dọc chuyển xuống hàng riêng
+        val toolsInBar = epTools.parent === epToolbar
+        if (narrow && toolsInBar) {
+            epToolbar.removeView(epTools)
+            body.addView(epTools, body.indexOfChild(epToolbar) + 1)
+            (epTools.layoutParams as LinearLayout.LayoutParams).apply {
+                width = LinearLayout.LayoutParams.MATCH_PARENT
+                marginStart = 0
+                topMargin = dp(6)
+            }
+        } else if (!narrow && !toolsInBar) {
+            body.removeView(epTools)
+            epToolbar.addView(epTools)
+            (epTools.layoutParams as LinearLayout.LayoutParams).apply {
+                width = LinearLayout.LayoutParams.WRAP_CONTENT
+                marginStart = dp(8)
+                topMargin = 0
+            }
         }
         head.requestLayout()
-        // Số cột tập: TV ~ ô 104dp; điện thoại dọc ô nhỏ hơn (~84dp) cho đủ 4 cột
+
+        // Số cột tập: TV 960dp (~860dp lưới) → 8–9 cột; điện thoại dọc ~ 4 cột
         val widthDp = resources.configuration.screenWidthDp.takeIf { it > 0 }
             ?: (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
-        val span = if (narrow) max(4, (widthDp - 28) / 84) else max(4, (widthDp - 72) / 104)
+        val padH = if (narrow) 40 else 100
+        val span = if (narrow) max(4, (widthDp - padH) / 82) else max(4, (widthDp - padH) / 96)
         (episodes.layoutManager as GridLayoutManager).spanCount = span
-        // Phim liên quan: dải vuốt ngang chiếm cả hàng, thấy ~5 phim (điện thoại dọc ~3) và một phần phim kế
+        // Phim liên quan: dải vuốt ngang chiếm cả hàng, thấy ~5-6 phim (điện thoại dọc ~3) và một phần phim kế
         related.spanCount = span
-        related.stripCellWidth = (dp(widthDp - if (narrow) 28 else 72) / ((if (narrow) 3 else 5) + 0.35f)).toInt()
+        val visible = if (narrow) 3 else max(5, (widthDp - padH) / 150)
+        related.stripCellWidth = (dp(widthDp - padH) / (visible + 0.35f)).toInt()
         related.notifyDataSetChanged()
     }
 
@@ -256,19 +355,21 @@ class DetailActivity : BaseActivity() {
         }
         findViewById<TextView>(R.id.info).text = d.info
         descView.text = d.description
-        descExpanded = false
-        descView.maxLines = if (Screen.narrow(this)) 4 else 3
-        descMore.text = "Xem thêm"
+        descView.visibility = if (d.description.isNullOrBlank()) View.GONE else View.VISIBLE
+        descTruncated = false
         descMore.visibility = View.GONE
-        descView.post {
-            val truncated = descView.layout?.let { l ->
-                l.lineCount > 0 && l.getEllipsisCount(l.lineCount - 1) > 0
-            } ?: ((d.description?.length ?: 0) > 140)
-            descMore.visibility = if (truncated) View.VISIBLE else View.GONE
+        if (!d.description.isNullOrBlank()) {
+            descView.post {
+                val truncated = descView.layout?.let { l ->
+                    l.lineCount > 0 && l.getEllipsisCount(l.lineCount - 1) > 0
+                } ?: (d.description.length > 120)
+                descTruncated = truncated
+                descMore.visibility = if (truncated) View.VISIBLE else View.GONE
+            }
         }
         d.poster?.let {
             ImageLoader.load(findViewById(R.id.poster), it)
-            ImageLoader.load(findViewById(R.id.backdrop), it, maxWidth = 200)
+            ImageLoader.load(backdropView, it, maxWidth = BACKDROP_MAX_WIDTH)
         }
         if (d.groups.isEmpty()) {
             status.message("Phim này chưa có tập nào.")
@@ -310,6 +411,7 @@ class DetailActivity : BaseActivity() {
                 )
             }, focusFirst = false)
             btnRelated.visibility = if (isMovie) View.GONE else View.VISIBLE
+            updateToolsVisibility()
         }
     }
 
@@ -322,10 +424,17 @@ class DetailActivity : BaseActivity() {
             ?.let { relatedRows.getOrNull(it / 2) }
         if (row == section) return
         section = row
-        (groupRow.parent as View).visibility = if (row != null) View.GONE else View.VISIBLE
-        (epLabel.parent as View).visibility = if (row == null && isMovie) View.GONE else View.VISIBLE
+        groupScroll.visibility = if (row != null) View.GONE else View.VISIBLE
+        epToolbar.visibility = if (row == null && isMovie) View.GONE else View.VISIBLE
+        updateToolsVisibility()
         rangeScroll.visibility = if (row != null || isMovie || fullEpisodes.size <= chunkSize) View.GONE else View.VISIBLE
         showEpisodeLabel()
+    }
+
+    private fun updateToolsVisibility() {
+        val any = section == null && !isMovie &&
+            (btnOrder.visibility == View.VISIBLE || btnJump.visibility == View.VISIBLE || btnRelated.visibility == View.VISIBLE)
+        epTools.visibility = if (any) View.VISIBLE else View.GONE
     }
 
     /** Nút «Liên quan ▼» (phim bộ): cuộn xuống hàng phim liên quan đầu tiên, chọn phim đầu. */
@@ -392,11 +501,12 @@ class DetailActivity : BaseActivity() {
         rangeIndex = if (activeIdx >= 0) activeIdx / chunkSize else 0
         buildRangeChips()
         applyEpisodeChunk()
-        (epLabel.parent as View).visibility = if (movie) View.GONE else View.VISIBLE
+        epToolbar.visibility = if (movie) View.GONE else View.VISIBLE
         showEpisodeLabel()
-        btnOrder.text = if (ascending) "Thứ tự: cũ → mới" else "Thứ tự: mới → cũ"
-        btnOrder.visibility = if (eps.size > 1) View.VISIBLE else View.GONE
-        btnJump.visibility = if (eps.size > 20) View.VISIBLE else View.GONE
+        btnOrder.text = if (ascending) "↑ Cũ→Mới" else "↓ Mới→Cũ"
+        btnOrder.visibility = if (eps.size > 1 && !movie) View.VISIBLE else View.GONE
+        btnJump.visibility = if (eps.size > 20 && !movie) View.VISIBLE else View.GONE
+        updateToolsVisibility()
         scrollToResume()
     }
 
@@ -550,7 +660,7 @@ class DetailActivity : BaseActivity() {
         btnPlay.text = when {
             resume != null -> "▶  Xem tiếp ${resume.title}"
             eps.size == 1 -> "▶  Xem phim"
-            else -> "▶  Xem ${latest.title} (mới nhất)"
+            else -> "▶  Xem ${latest.title} (mới)"
         }
         btnPlay.setOnClickListener { play(resume ?: latest) }
 
@@ -559,7 +669,7 @@ class DetailActivity : BaseActivity() {
         btnLatest.setOnClickListener { play(latest) }
 
         btnFirst.visibility = if (eps.size > 1) View.VISIBLE else View.GONE
-        btnFirst.text = "Xem từ ${eps.first().title}"
+        btnFirst.text = "Từ ${eps.first().title}"
         btnFirst.setOnClickListener { play(eps.first()) }
 
         val primary = resume ?: latest
@@ -577,7 +687,7 @@ class DetailActivity : BaseActivity() {
         val resume = Prefs.historyFor(d.url)?.let { h -> d.groups.firstNotNullOfOrNull { g -> g.episodes.firstOrNull { it.url == h.epUrl } } }
 
         btnPlay.visibility = View.VISIBLE
-        btnPlay.text = if (resume != null) "▶  Xem tiếp ${name(resume)}" else "▶  Xem từ ${name(first)}"
+        btnPlay.text = if (resume != null) "▶  Xem tiếp ${name(resume)}" else "▶  Xem ${name(first)}"
         btnPlay.setOnClickListener { play(resume ?: first) }
 
         btnLatest.visibility = if (latest != first && latest != resume) View.VISIBLE else View.GONE
@@ -585,7 +695,7 @@ class DetailActivity : BaseActivity() {
         btnLatest.setOnClickListener { play(latest) }
 
         btnFirst.visibility = if (resume != null && resume != first) View.VISIBLE else View.GONE
-        btnFirst.text = "Xem từ ${name(first)}"
+        btnFirst.text = "Từ ${name(first)}"
         btnFirst.setOnClickListener { play(first) }
 
         val primary = resume ?: first
@@ -605,23 +715,50 @@ class EpisodeAdapter(private val onClick: (Episode) -> Unit) : RecyclerView.Adap
         fun indexOfNumberIn(list: List<Episode>, n: Int) = list.indexOfFirst { numberOf(it.title) == n }
     }
 
-    class Holder(val text: TextView) : RecyclerView.ViewHolder(text)
+    class Holder(val text: TextView) : RecyclerView.ViewHolder(text) {
+        var bound: Episode? = null
+    }
 
     private var items: List<Episode> = emptyList()
     private var watched: Set<String> = emptySet()
     private var activeEpUrl: String? = null
 
     fun submit(list: List<Episode>, activeUrl: String? = activeEpUrl) {
-        items = list
+        val oldItems = items
+        val oldWatched = watched
+        val oldActive = activeEpUrl
+        val newList = list.toList()
+        val newWatched = Prefs.watchedEpisodes()
+        items = newList
+        watched = newWatched
         activeEpUrl = activeUrl
-        watched = Prefs.watchedEpisodes()
-        notifyDataSetChanged()
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize() = oldItems.size
+            override fun getNewListSize() = newList.size
+            override fun areItemsTheSame(o: Int, n: Int) = oldItems[o].url == newList[n].url
+            override fun areContentsTheSame(o: Int, n: Int): Boolean {
+                val oe = oldItems[o]
+                val ne = newList[n]
+                return oe == ne &&
+                    (oe.url == oldActive) == (ne.url == activeUrl) &&
+                    (oe.url in oldWatched) == (ne.url in newWatched)
+            }
+        })
+        diff.dispatchUpdatesTo(this)
     }
 
     fun refreshWatched(activeUrl: String? = activeEpUrl) {
+        val oldWatched = watched
+        val oldActive = activeEpUrl
+        val newWatched = Prefs.watchedEpisodes()
+        watched = newWatched
         activeEpUrl = activeUrl
-        watched = Prefs.watchedEpisodes()
-        notifyDataSetChanged()
+        for (i in items.indices) {
+            val u = items[i].url
+            if ((u == oldActive) != (u == activeUrl) || (u in oldWatched) != (u in newWatched)) {
+                notifyItemChanged(i)
+            }
+        }
     }
 
     fun indexOf(url: String) = items.indexOfFirst { it.url == url }
@@ -630,15 +767,19 @@ class EpisodeAdapter(private val onClick: (Episode) -> Unit) : RecyclerView.Adap
 
     override fun getItemCount() = items.size
 
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
-        Holder(LayoutInflater.from(parent.context).inflate(R.layout.item_episode, parent, false) as TextView)
-            .also { it.text.focusZoom(1.08f) }
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+        val tv = LayoutInflater.from(parent.context).inflate(R.layout.item_episode, parent, false) as TextView
+        tv.focusZoom(1.04f)
+        val holder = Holder(tv)
+        tv.setOnClickListener { holder.bound?.let(onClick) }
+        return holder
+    }
 
     override fun onBindViewHolder(holder: Holder, position: Int) {
         val ep = items[position]
+        holder.bound = ep
         holder.text.text = ep.title
         holder.text.isSelected = ep.url == activeEpUrl
         holder.text.isActivated = ep.url in watched
-        holder.text.setOnClickListener { onClick(ep) }
     }
 }

@@ -221,6 +221,7 @@ class PlayerActivity : BaseActivity() {
 
     /** Chỗ của WebView trong màn trình phát (lấy lại từ cửa sổ nhỏ khi phóng to). */
     private lateinit var webHost: ViewGroup
+    private lateinit var exoHost: ViewGroup
 
     /** Vừa ở cửa sổ nhỏ mà chưa quay lại toàn màn hình: dừng hẳn (onStop) lúc này = người xem đã đóng cửa sổ nhỏ. */
     private var leftPip = false
@@ -245,7 +246,7 @@ class PlayerActivity : BaseActivity() {
 
     private val pipClosedCheck = Runnable { if (stopped && !isFinishing) finish() }
 
-    private lateinit var web: WebView
+    private var webView: WebView? = null
     private lateinit var fullscreen: FrameLayout
     private lateinit var loading: View
     private lateinit var loadingProgress: ProgressBar
@@ -323,22 +324,41 @@ class PlayerActivity : BaseActivity() {
     private var webBlank = true
     private var nextPrefetched = false
 
-    private fun activeVideoView(): View = if (nativeMode) exoView else web
+    private fun ensureWebView(): WebView {
+        webView?.let { return it }
+        // TODO(merge): AppProxy.ensureWebViewProxy()
+        val w = WebView(this)
+        webHost.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        webView = w
+        setupWebView(w)
+        if (nativeMode) w.visibility = View.GONE
+        return w
+    }
+
+    private fun activeVideoView(): View? = if (nativeMode) exoView else webView
 
     private fun refreshVideoViews() {
-        web.visibility = if (nativeMode) View.GONE else View.VISIBLE
+        webView?.visibility = if (nativeMode) View.GONE else View.VISIBLE
         exoView.visibility = if (nativeMode) View.VISIBLE else View.GONE
         if (mini) {
-            MiniPlayer.release(if (nativeMode) web else exoView)
+            if (nativeMode) webView?.let { MiniPlayer.release(it) } else MiniPlayer.release(exoView)
             restoreVideoViews()
-            MiniPlayer.start(activeVideoView(), osdTitle.text.toString()) { a -> expandPip(a) }
-            MiniPlayer.reattach()
+            activeVideoView()?.let { v ->
+                MiniPlayer.start(v, osdTitle.text.toString()) { a -> expandPip(a) }
+                MiniPlayer.reattach()
+            }
         }
     }
 
     private fun restoreVideoViews() {
-        for (v in listOf(web, exoView)) if (v.parent == null) {
-            webHost.addView(v, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        webView?.let { w ->
+            if (w.parent == null) {
+                webHost.addView(w, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            }
+        }
+        if (exoView.parent == null) {
+            val idx = (exoHost.indexOfChild(webHost) + 1).coerceIn(0, exoHost.childCount)
+            exoHost.addView(exoView, idx, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
     }
 
@@ -393,7 +413,7 @@ class PlayerActivity : BaseActivity() {
 
     private val poll = object : Runnable {
         override fun run() {
-            if (nativeMode) pollNative() else web.evaluateJavascript("[window.__chimtoLoad||0,window.__chimtoState||null,window.__chimtoSubNote||null]") { onState(it) }
+            if (nativeMode) pollNative() else webView?.evaluateJavascript("[window.__chimtoLoad||0,window.__chimtoState||null,window.__chimtoSubNote||null]") { onState(it) }
             mainHandler.postDelayed(this, 1000)
         }
     }
@@ -405,6 +425,8 @@ class PlayerActivity : BaseActivity() {
         session?.seeked()
         cmd("seekTo", target)
         state = state?.copy(t = target)
+        lastSave = System.currentTimeMillis()
+        savePosition()
         updateOsd()
     }
 
@@ -412,9 +434,9 @@ class PlayerActivity : BaseActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_player)
-        web = findViewById(R.id.web)
+        webHost = findViewById(R.id.webHost)
         exoView = findViewById(R.id.exoView)
-        webHost = web.parent as ViewGroup
+        exoHost = exoView.parent as ViewGroup
         fullscreen = findViewById(R.id.fullscreen)
         loading = findViewById(R.id.loading)
         loadingProgress = findViewById(R.id.loadingProgress)
@@ -459,7 +481,6 @@ class PlayerActivity : BaseActivity() {
         focusJs = scripts.focus
         wrapperHtml = scripts.wrapper
         hlsHtml = scripts.hls
-        setupWebView()
         setupPanel()
         setupTouch()
         setupPip()
@@ -521,7 +542,7 @@ class PlayerActivity : BaseActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupWebView() {
+    private fun setupWebView(web: WebView) {
         web.setBackgroundColor(Color.BLACK)
         web.isFocusable = false
         web.settings.apply {
@@ -775,12 +796,12 @@ class PlayerActivity : BaseActivity() {
         showLoading("Đang mở trang tập phim…")
         startHint = startFor()
         webBlank = false
-        web.loadUrl(src.epUrl)
+        ensureWebView().loadUrl(src.epUrl)
     }
 
     private fun injectPageScripts(url: String) {
         if (!pageMode || !url.startsWith("http")) return
-        web.evaluateJavascript("window.__chimtoLoad=$pageLoad;\n" + focusJs + "\n" + agentJs, null)
+        webView?.evaluateJavascript("window.__chimtoLoad=$pageLoad;\n" + focusJs + "\n" + agentJs, null)
     }
 
     private fun playServer(s: Server?) {
@@ -811,7 +832,7 @@ class PlayerActivity : BaseActivity() {
                     embedUrl = url
                     startHint = startFor()
                     webBlank = false
-                    web.loadDataWithBaseURL(src.epUrl, marked(wrapperHtml.replace("{{SRC}}", htmlAttr(url))), "text/html", "utf-8", null)
+                    ensureWebView().loadDataWithBaseURL(src.epUrl, marked(wrapperHtml.replace("{{SRC}}", htmlAttr(url))), "text/html", "utf-8", null)
                 }
             }.onFailure {
                 showError("${it.friendly()}\nNhấn ▼ để chọn server khác.")
@@ -837,7 +858,7 @@ class PlayerActivity : BaseActivity() {
             .replace("{{HLSJS}}", if (v.hls) HLS_FULL_JS else HLS_JS).replace("{{CAP}}", v.hls.toString())
             .replace("{{AGENT}}", agentJs)
         webBlank = false
-        web.loadDataWithBaseURL(src.epUrl, marked(page), "text/html", "utf-8", null)
+        ensureWebView().loadDataWithBaseURL(src.epUrl, marked(page), "text/html", "utf-8", null)
         v.subsLater?.let { pollSubs(it, t) }
     }
 
@@ -942,7 +963,7 @@ class PlayerActivity : BaseActivity() {
         pageLoad++
         if (!webBlank) {
             webBlank = true
-            web.loadUrl("about:blank")
+            webView?.loadUrl("about:blank")
         }
     }
 
@@ -1070,7 +1091,7 @@ class PlayerActivity : BaseActivity() {
             if (subs.isEmpty()) return@setOnClickListener
             subIdx = if (subIdx + 1 >= subs.size) -1 else subIdx + 1
             Prefs.subLang = subs.getOrNull(subIdx)?.lang ?: "off"
-            web.evaluateJavascript("window.__chimtoSub&&__chimtoSub($subIdx)", null)
+            webView?.evaluateJavascript("window.__chimtoSub&&__chimtoSub($subIdx)", null)
             showSubButtons()
         }
         btnSubEarly.setOnClickListener { nudgeSub(-0.5) }
@@ -1114,7 +1135,7 @@ class PlayerActivity : BaseActivity() {
         if (subs.isEmpty()) return
         subDelay = Math.round((subDelay + d) * 10) / 10.0
         Prefs.setSubDelay(source?.epUrl ?: episodeUrl, subDelay)
-        web.evaluateJavascript("window.__chimtoSubDelay&&__chimtoSubDelay($subDelay)", null)
+        webView?.evaluateJavascript("window.__chimtoSubDelay&&__chimtoSubDelay($subDelay)", null)
         showSubButtons()
         showHud("Phụ đề: " + if (subDelay == 0.0) "đúng như bản gốc" else delayText(subDelay) + " so với bản gốc", ms = 1500)
     }
@@ -1134,7 +1155,7 @@ class PlayerActivity : BaseActivity() {
     /** Tệp phụ đề hỏng thì trang tự sang tệp sau — hỏi lại tệp đang hiện cho đúng chữ trên nút. */
     private fun syncSubIdx() {
         if (subs.isEmpty()) return
-        web.evaluateJavascript("window.__chimtoSubNow?__chimtoSubNow():null") { r ->
+        webView?.evaluateJavascript("window.__chimtoSubNow?__chimtoSubNow():null") { r ->
             r?.trim()?.toIntOrNull()?.let { if (it != subIdx) { subIdx = it; showSubButtons() } }
         }
     }
@@ -1158,7 +1179,7 @@ class PlayerActivity : BaseActivity() {
                 setSubs(subs + list.filter { n -> subs.none { it.url == n.url } })
                 keep?.let { subIdx = it }
                 showSubButtons()
-                web.evaluateJavascript("window.__chimtoSubs&&__chimtoSubs(${subsJson(subs)},$subIdx)", null)
+                webView?.evaluateJavascript("window.__chimtoSubs&&__chimtoSubs(${subsJson(subs)},$subIdx)", null)
                 subs.getOrNull(subIdx)?.let { notice.show("Đã có phụ đề ${it.label.replaceFirstChar { c -> c.lowercase() }} — ▼ để chọn bản khác hoặc chỉnh chữ sớm / muộn.", 5000) }
             }
         }, 4000)
@@ -1214,7 +1235,7 @@ class PlayerActivity : BaseActivity() {
             btnQuality.visibility = View.GONE
             return
         }
-        web.evaluateJavascript("window.__chimtoLevels?__chimtoLevels():null") { showQuality(it) }
+        webView?.evaluateJavascript("window.__chimtoLevels?__chimtoLevels():null") { showQuality(it) }
     }
 
     /** Tự động → bản cao nhất (4K) → … → bản thấp nhất → tự động; nhớ cho các phim sau (bản thiếu thì lấy bản thấp hơn gần nhất). */
@@ -1228,7 +1249,7 @@ class PlayerActivity : BaseActivity() {
         if (nativeMode) {
             exo?.let { applyNativeQuality(it, next) }
             syncQuality()
-        } else web.evaluateJavascript("window.__chimtoQuality?__chimtoQuality($next):null") { showQuality(it) }
+        } else webView?.evaluateJavascript("window.__chimtoQuality?__chimtoQuality($next):null") { showQuality(it) }
         showHud("Chất lượng: " + if (next == 0) "Tự động (vừa màn hình)" else qualityName(next), ms = 1500)
     }
 
@@ -1388,9 +1409,15 @@ class PlayerActivity : BaseActivity() {
         if (started && !introDone && !s.paused) skipIntro(s)
         if (osd.visibility == View.VISIBLE) updateOsd()
         if (touchBar.visibility == View.VISIBLE) updateTouchBar()
-        if (wasPaused != null && wasPaused != s.paused) showOsd()
+        if (wasPaused != null && wasPaused != s.paused) {
+            showOsd()
+            if (s.paused && started) {
+                lastSave = now
+                savePosition()
+            }
+        }
 
-        if (started && now - lastSave > 5000) {
+        if (started && now - lastSave > 15_000) {
             lastSave = now
             savePosition()
         }
@@ -1567,7 +1594,7 @@ class PlayerActivity : BaseActivity() {
             }
             return
         }
-        web.evaluateJavascript("window.chimtoCmd&&chimtoCmd('$name',${arg ?: "null"})", null)
+        webView?.evaluateJavascript("window.chimtoCmd&&chimtoCmd('$name',${arg ?: "null"})", null)
     }
 
     // ---- Phím remote / bàn phím ----
@@ -2134,9 +2161,10 @@ class PlayerActivity : BaseActivity() {
         hideTouch()
         osd.visibility = View.GONE
         dismissSuggestion()
+        val video = activeVideoView() ?: return
         mini = true
         notice.muted = true
-        MiniPlayer.start(activeVideoView(), osdTitle.text.toString()) { a -> expandPip(a) }
+        MiniPlayer.start(video, osdTitle.text.toString()) { a -> expandPip(a) }
         miniCaption()
         moveTaskToBack(true)
         pipListeners.toList().forEach { it() }
@@ -2147,7 +2175,7 @@ class PlayerActivity : BaseActivity() {
         if (!mini) return
         mini = false
         notice.muted = inPip
-        MiniPlayer.release(web)
+        webView?.let { MiniPlayer.release(it) }
         MiniPlayer.release(exoView)
         restoreVideoViews()
         pipListeners.toList().forEach { it() }
@@ -2297,7 +2325,7 @@ class PlayerActivity : BaseActivity() {
         super.onResume()
         leftPip = false
         exitMini() // phóng to từ cửa sổ nhỏ trong app
-        web.onResume()
+        webView?.onResume()
         mainHandler.removeCallbacks(poll)
         mainHandler.post(poll)
     }
@@ -2314,7 +2342,7 @@ class PlayerActivity : BaseActivity() {
         }
         cmd("pause")
         mainHandler.removeCallbacks(poll)
-        web.onPause()
+        webView?.onPause()
         super.onPause()
     }
 
@@ -2332,7 +2360,7 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(pipClosedCheck)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)
         if (currentRef?.get() === this) currentRef = null
-        MiniPlayer.release(web)
+        webView?.let { MiniPlayer.release(it) }
         MiniPlayer.release(exoView)
         nativeMode = false
         exoView.player = null
@@ -2341,8 +2369,9 @@ class PlayerActivity : BaseActivity() {
         mini = false
         inPip = false
         token++
-        web.stopLoading()
-        web.destroy()
+        webView?.stopLoading()
+        webView?.destroy()
+        webView = null
         super.onDestroy()
         pipListeners.toList().forEach { it() }
     }

@@ -3,6 +3,7 @@ package vn.chimto.tv
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextWatcher
@@ -28,6 +29,8 @@ import kotlin.math.max
  * sẵn kênh. Cùng cách chạy với màn Truyền hình của bản Legacy (CBTVViewController).
  */
 class TvActivity : BaseActivity() {
+    // TODO(merge): override val touchBackSlotId = R.id.touchBackSlot
+
     companion object {
         private const val FAV = -2L
         private const val ALL = -1L
@@ -115,9 +118,31 @@ class TvActivity : BaseActivity() {
             group = if (intent.getBooleanExtra("favs", false)) FAV else ALL
         }
         Iptv.listen(changed)
+        applyLayout()
         debugIntent(intent)
         rebuild()
         if (Iptv.activeList != null) Iptv.refresh(false) { err -> if (err != null) toast(err) }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyLayout()
+    }
+
+    private fun applyLayout() {
+        val narrow = Screen.narrow(this)
+        val padH = dp(if (narrow) 14 else 36)
+        findViewById<View>(R.id.header).setPaddingRelative(padH, dp(if (narrow) 10 else 20), padH, dp(10))
+        groupsView.setPaddingRelative(padH, dp(6), dp(8), dp(24))
+        groupsView.layoutParams = groupsView.layoutParams.apply {
+            width = dp(if (narrow) 156 else 244)
+        }
+        grid.setPaddingRelative(dp(10), dp(8), padH, dp(24))
+        search.layoutParams = search.layoutParams.apply {
+            width = dp(if (narrow) 136 else 200)
+        }
+        info.visibility = if (narrow) View.GONE else View.VISIBLE
+        updateSpan()
     }
 
     override fun onDestroy() {
@@ -454,7 +479,7 @@ class TvActivity : BaseActivity() {
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
             val v = LayoutInflater.from(parent.context).inflate(R.layout.item_channel, parent, false)
-            v.focusZoom(1.04f)
+            v.focusZoom(1.03f)
             val h = Holder(v)
             v.setOnClickListener { h.bindingAdapterPosition.takeIf { it >= 0 }?.let(::openAt) }
             v.setOnLongClickListener {
