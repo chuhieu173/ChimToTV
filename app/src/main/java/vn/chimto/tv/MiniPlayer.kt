@@ -61,6 +61,8 @@ object MiniPlayer {
 
     fun reattach() { host?.get()?.takeUnless { it.isFinishing || it.isDestroyed }?.let(::attach) }
 
+    private fun bottomMargin(a: Activity) = a.dp(if (Screen.narrow(a)) 88 else 20)
+
     /** Điện thoại vừa xoay: đổi cỡ cửa sổ nhỏ theo hướng mới. */
     fun relayout(a: Activity) {
         val f = frame ?: return
@@ -69,6 +71,7 @@ object MiniPlayer {
         f.layoutParams = (f.layoutParams as FrameLayout.LayoutParams).apply {
             width = w
             height = h
+            bottomMargin = bottomMargin(a)
         }
     }
 
@@ -104,7 +107,7 @@ object MiniPlayer {
             }
             clipToOutline = true
             layoutParams = FrameLayout.LayoutParams(width, height, Gravity.BOTTOM or Gravity.END)
-                .apply { setMargins(0, 0, a.dp(20), a.dp(20)) }
+                .apply { setMargins(0, 0, a.dp(20), bottomMargin(a)) }
         }
         caption = TextView(a).apply {
             text = this@MiniPlayer.text

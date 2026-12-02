@@ -22,4 +22,11 @@
     <color name="badge_hd">#186BAD</color>
     <color name="watched">#2A2A2A</color>
     <color name="scrim">#CC0D0D0D</color>
+    <!-- TV Cinema tokens: floating translucent drawer & hero spotlight -->
+    <color name="nav_drawer_bg">#F2121318</color>
+    <color name="nav_drawer_stroke">#343438</color>
+    <color name="scrim_nav">#B30A0A0C</color>
+    <color name="menu_trigger_bg">#CC181920</color>
+    <color name="hero_pill_bg">#BF1B1D24</color>
+    <color name="hero_pill_stroke">#38FFFFFF</color>
 </resources>

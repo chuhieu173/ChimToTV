@@ -3,6 +3,7 @@ package vn.chimto.tv
 import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Outline
 import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Handler
@@ -11,11 +12,15 @@ import android.util.AttributeSet
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.animation.DecelerateInterpolator
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import javax.net.ssl.SSLException
 import kotlin.math.roundToInt
@@ -86,15 +91,49 @@ fun Throwable.friendly(): String {
     } + AppProxy.note() + hint
 }
 
+private val FOCUS_INTERPOLATOR = DecelerateInterpolator()
+
 /**
- * Phóng to nhẹ khi được chọn bằng remote. Không có bóng đổ (outlineProvider = null) vì GPU của TV yếu vẽ bóng rất tốn;
- * translationZ nhỏ chỉ để ô được chọn vẽ đè lên ô bên cạnh khi phóng to.
+ * Phóng to nhẹ khi được chọn bằng remote (mặc định 1.04 để luôn nằm gọn trong khoảng đệm an toàn của khung cha).
+ * Không có bóng đổ (outlineProvider = null) vì GPU của TV yếu vẽ bóng rất tốn; translationZ nhỏ chỉ để ô được chọn
+ * vẽ đè lên ô bên cạnh khi phóng to.
  */
-fun View.focusZoom(scale: Float = 1.07f) {
+fun View.focusZoom(scale: Float = 1.04f, onFocus: ((Boolean) -> Unit)? = null) {
     outlineProvider = null
     setOnFocusChangeListener { v, has ->
-        v.animate().scaleX(if (has) scale else 1f).scaleY(if (has) scale else 1f).setDuration(120).start()
+        v.animate().cancel()
+        val target = if (has) scale else 1f
+        v.animate().scaleX(target).scaleY(target).setDuration(90L).setInterpolator(FOCUS_INTERPOLATOR).start()
         v.translationZ = if (has) 1f else 0f
+        onFocus?.invoke(has)
+    }
+}
+
+private val roundOutlines = ConcurrentHashMap<Int, ViewOutlineProvider>()
+
+/** Dùng chung một ViewOutlineProvider cho cùng bán kính bo góc (tránh cấp phát mỗi ViewHolder). */
+fun roundOutline(radiusPx: Int): ViewOutlineProvider = roundOutlines.getOrPut(radiusPx) {
+    val r = radiusPx.toFloat()
+    object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, r)
+        }
+    }
+}
+
+/** Khung bo góc cắt sạch toàn bộ lớp con (ảnh, dải tiến độ, lớp phủ) — không bị góc vuông thò ra ngoài viền bo. */
+class RoundedFrameLayout @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : FrameLayout(context, attrs, defStyleAttr) {
+    init {
+        outlineProvider = roundOutline(context.dp(10))
+        clipToOutline = true
+    }
+
+    fun setCornerRadiusDp(dp: Int) {
+        outlineProvider = roundOutline(context.dp(dp))
     }
 }
 
@@ -184,15 +223,13 @@ class Notice(private val view: TextView) {
  */
 class PosterView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) : ImageView(context, attrs) {
     private var settingImage = false
-    private val cornerRadius = context.dp(10).toFloat()
+    private val placeholderColor = context.colorOf(R.color.surface2)
+    private var showingImage = false
 
     init {
         clipToOutline = true
-        outlineProvider = object : android.view.ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: android.graphics.Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, cornerRadius)
-            }
-        }
+        outlineProvider = roundOutline(context.dp(10))
+        setBackgroundColor(placeholderColor)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -203,8 +240,12 @@ class PosterView @JvmOverloads constructor(context: Context, attrs: AttributeSet
     override fun setImageDrawable(drawable: Drawable?) {
         settingImage = true
         super.setImageDrawable(drawable)
-        // Nền giữ chỗ chỉ cần khi chưa có ảnh (đỡ vẽ chồng một lớp dưới ảnh)
-        setBackgroundColor(if (drawable == null) context.colorOf(R.color.surface2) else 0)
+        // Chỉ đổi nền khi chuyển giữa trạng thái giữ chỗ ↔ đã có ảnh (tránh overdraw & invalidate thừa khi tái sử dụng ô)
+        val hasImage = drawable != null
+        if (hasImage != showingImage) {
+            showingImage = hasImage
+            if (hasImage) background = null else setBackgroundColor(placeholderColor)
+        }
         settingImage = false
     }
 

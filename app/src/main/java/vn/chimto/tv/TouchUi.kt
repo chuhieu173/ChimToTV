@@ -44,12 +44,16 @@ abstract class BaseActivity : Activity() {
     /** Chỗ đặt nút (mặc định góc trên bên phải). */
     protected open val touchBackGravity = Gravity.TOP or Gravity.END
 
+    /** ID của ViewGroup (ví dụ @id/touchBackSlot trong thanh tiêu đề) để gắn nút inline, không che nội dung. */
+    protected open val touchBackSlotId: Int = 0
+
     protected open fun onTouchBack() {
         @Suppress("DEPRECATION")
         onBackPressed()
     }
 
     private var touchBack: TextView? = null
+    private var touchBackSlot: android.view.ViewGroup? = null
 
     /** Ô nhập ở cuối màn (Duyệt web): chừa chỗ cho bàn phím ảo (Android 15 vẽ tràn màn, adjustResize không tự co). */
     protected open val padForKeyboard = false
@@ -70,14 +74,21 @@ abstract class BaseActivity : Activity() {
         super.onPostCreate(savedInstanceState)
         fitSystemBars()
         val label = touchBackLabel ?: return
+        val slot = if (touchBackSlotId != 0) findViewById<android.view.ViewGroup>(touchBackSlotId) else null
+        touchBackSlot = slot
         touchBack = TextView(this).apply {
             text = label
-            textSize = 16f
+            textSize = if (slot != null) 14f else 15f
             setTextColor(colorStateOf(R.color.text_on_focus))
             setBackgroundResource(R.drawable.bg_button)
-            setPadding(dp(18), dp(8), dp(18), dp(8)) // thấp, khỏi đụng ô nhập ngay dưới tiêu đề màn hình
+            if (slot != null) {
+                setPadding(dp(14), dp(6), dp(14), dp(6))
+            } else {
+                setPadding(dp(16), dp(8), dp(16), dp(8))
+                elevation = dp(4).toFloat()
+            }
             isFocusable = false
-            elevation = dp(6).toFloat()
+            isSingleLine = true
             setOnClickListener { onTouchBack() }
         }
         // Phím điều hướng đầu tiên sau khi chạm (▲▼◀▶, OK) bị Android dùng để rời chế độ chạm, không tới
@@ -88,11 +99,22 @@ abstract class BaseActivity : Activity() {
                 showTouchBack()
             }
         }
-        findViewById<FrameLayout>(android.R.id.content).addView(
-            touchBack,
-            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, touchBackGravity)
-                .apply { setMargins(dp(18), dp(10), dp(18), dp(14)) },
-        )
+        if (slot != null) {
+            slot.removeAllViews()
+            slot.addView(
+                touchBack,
+                android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        } else {
+            findViewById<FrameLayout>(android.R.id.content).addView(
+                touchBack,
+                FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, touchBackGravity)
+                    .apply { setMargins(dp(18), dp(10), dp(18), dp(14)) },
+            )
+        }
         showTouchBack()
     }
 
@@ -181,12 +203,13 @@ abstract class BaseActivity : Activity() {
     private fun showTouchBack() {
         val shown = TouchUi.active && !touchBackHidden
         touchBack?.visibility = if (shown) View.VISIBLE else View.GONE
-        // Điện thoại cầm dọc: nút ở góc trên có dải riêng — nội dung (Cài đặt, chi tiết phim) cuộn không chui xuống dưới nút
-        val reserve = shown && touchBack != null && touchBackGravity and Gravity.VERTICAL_GRAVITY_MASK == Gravity.TOP &&
-            Screen.narrow(this)
+        touchBackSlot?.visibility = if (shown) View.VISIBLE else View.GONE
+        // Nút nổi (màn không gắn inline vào touchBackSlot): chừa dải trên cùng ở mọi hướng để không bao giờ che tiêu đề / nút
+        val reserve = touchBackSlot == null && shown && touchBack != null &&
+            touchBackGravity and Gravity.VERTICAL_GRAVITY_MASK == Gravity.TOP
         val root = findViewById<FrameLayout>(android.R.id.content).getChildAt(0)
         (root?.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            val top = if (reserve) dp(58) else 0
+            val top = if (reserve) dp(56) else 0
             if (lp.topMargin != top) {
                 lp.topMargin = top
                 root.layoutParams = lp

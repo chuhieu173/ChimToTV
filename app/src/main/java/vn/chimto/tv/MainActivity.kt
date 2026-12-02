@@ -4,21 +4,27 @@ import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import java.lang.ref.WeakReference
 import kotlin.math.max
 
 /**
@@ -34,28 +40,52 @@ fun siteTag(host: String, sites: List<String>): String {
 }
 
 class MainActivity : BaseActivity() {
-    // Trang chủ: nút cảm ứng thoát app luôn (remote thì Back hai lần)
+    // Trang chủ: nút cảm ứng thoát app luôn (remote thì Back hai lần), gắn inline vào topBar để không che tiêu đề
     override val touchBackLabel = "Thoát"
+    override val touchBackSlotId = R.id.touchBackSlot
 
     override fun onTouchBack() {
         PlayerActivity.closeMini()
         finish()
     }
 
-    private enum class Kind { PIP_EXPAND, PIP_CLOSE, PROFILE, HOME, SEARCH, HISTORY, FOLLOWS, IMDB, TV, CATEGORY, FILTER, SITE, WEB, CLEAR, INVITE, SETTINGS }
+    private enum class Kind {
+        HEADER, PIP_EXPAND, PIP_CLOSE, PROFILE, HOME, SEARCH, HISTORY, FOLLOWS, IMDB, TV, CATEGORY, FILTER, SITE, WEB, CLEAR, INVITE, SETTINGS,
+    }
 
     private data class Entry(val title: String, val kind: Kind, val url: String? = null)
 
+    private lateinit var bodyView: ViewGroup
+    private lateinit var topBar: View
     private lateinit var menu: RecyclerView
     private lateinit var grid: RecyclerView
     private lateinit var titleView: TextView
+    private lateinit var topSpacer: View
     private lateinit var siteLabel: TextView
     private lateinit var search: EditText
     private lateinit var status: StatusView
     private lateinit var side: View
     private lateinit var scrim: View
-    private lateinit var menuBtn: View
+    private lateinit var drawerHint: View
+    private lateinit var menuTrigger: View
+    private lateinit var menuTriggerIcon: ImageView
+    private lateinit var menuBrandDot: View
+    private lateinit var menuTriggerLabel: TextView
     private lateinit var siteTag: TextView
+    private lateinit var profilePill: View
+    private lateinit var profileDot: View
+    private lateinit var profileName: TextView
+    private lateinit var heroBackdropGroup: View
+    private lateinit var heroBackdrop: ImageView
+    private lateinit var heroStage: View
+    private lateinit var heroKicker: TextView
+    private lateinit var heroTitle: TextView
+    private lateinit var heroMetaRow: View
+    private lateinit var heroImdb: TextView
+    private lateinit var heroBadge: TextView
+    private lateinit var heroChip: TextView
+    private lateinit var heroExtra: TextView
+    private lateinit var heroSub: TextView
     private lateinit var bottomDock: View
     private lateinit var dockHome: View
     private lateinit var dockSearch: View
@@ -63,11 +93,36 @@ class MainActivity : BaseActivity() {
     private lateinit var dockSettings: View
     private var dockHidden = false
 
-    /** Ngăn kéo menu đang mở (điện thoại cầm dọc). */
-    private var drawerOpen = false
+    /** Ngăn kéo điều hướng đang mở (ẩn mặc định trên cả TV lẫn điện thoại). */
+    private var navOpen = false
 
-    private val menuAdapter = MenuAdapter<Entry>({ it.title }, ::onMenu)
-    private val gridAdapter = FilmGridAdapter(::openFilm, ::loadMore, ::confirmRemove, ::openMore, ::toggleTopic, ::rowMenu, ::openChannel)
+    /** View & khoá nội dung trước khi mở ngăn kéo — đóng ngăn kéo thì khôi phục tiêu điểm chính xác. */
+    private var lastContentFocus: WeakReference<View>? = null
+    private var lastContentKey: String? = null
+
+    /** Hero Spotlight đang hiển thị (debounce 110ms khi bấm remote liên tục để giữ 60fps). */
+    private var heroRow: GridRow? = null
+    private var heroBackdropUrl: String? = null
+    private val heroUpdate = Runnable { heroRow?.let(::renderHero) }
+    private val navInterpolator = DecelerateInterpolator()
+
+    private val menuAdapter = MenuAdapter<Entry>(
+        label = { it.title },
+        onClick = ::onMenu,
+        icon = ::entryIcon,
+        isHeader = { it.kind == Kind.HEADER },
+        itemKey = { e -> if (e.kind == Kind.HEADER) "hdr:${e.title}" else "${e.kind.name}:${e.url.orEmpty()}" },
+    )
+    private val gridAdapter = FilmGridAdapter(
+        onClick = ::openFilm,
+        onNearEnd = ::loadMore,
+        onRemove = ::confirmRemove,
+        onMore = ::openMore,
+        onChip = ::toggleTopic,
+        onRowMenu = ::rowMenu,
+        onChannel = ::openChannel,
+        onFocus = ::onCellFocused,
+    )
     private lateinit var homeNote: TextView
 
     /**
@@ -93,6 +148,7 @@ class MainActivity : BaseActivity() {
     private var pendingFocus: String? = null
     private var loadedMix: Boolean? = null
     private var loadedKids: Boolean? = null
+
     /** Các hàng trang chủ lúc tải (Cài đặt → Trang chủ → Các hàng): đổi thì tải lại trang chủ (hàng vừa bật cần tải). */
     private var loadedRows: String? = null
 
@@ -100,7 +156,7 @@ class MainActivity : BaseActivity() {
     private fun rowsSignature() = Prefs.homeRows.joinToString(",") + "|" + Prefs.homeCustom.joinToString(",") { it.json().toString() } +
         "|" + Prefs.homeSrcOff.sorted().joinToString(",")
 
-    /** Bố cục lần trước là cầm dọc (đổi thì trang chủ tổng hợp xếp lại: lưới ↔ dải vuốt ngang). */
+    /** Bố cục lần trước là cầm dọc (đổi thì trang chủ tổng hợp xếp lại). */
     private var layoutNarrow: Boolean? = null
 
     /**
@@ -132,22 +188,59 @@ class MainActivity : BaseActivity() {
     /** Phim vào / ra khỏi cửa sổ nhỏ (hình trong hình): thêm / bỏ mục "Phóng to", "Tắt phim thu nhỏ" ở đầu menu. */
     private val pipChanged: () -> Unit = { if (!isFinishing && !isDestroyed) refreshMenu() }
 
+    private fun entryIcon(e: Entry): Int = when (e.kind) {
+        Kind.HOME -> R.drawable.ic_nav_home
+        Kind.SEARCH -> R.drawable.ic_nav_search
+        Kind.HISTORY -> R.drawable.ic_nav_history
+        Kind.SETTINGS -> R.drawable.ic_nav_settings
+        else -> 0
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        bodyView = findViewById(R.id.body)
+        topBar = findViewById(R.id.topBar)
         menu = findViewById(R.id.menu)
         grid = findViewById(R.id.grid)
         titleView = findViewById(R.id.title)
+        topSpacer = findViewById(R.id.topSpacer)
         siteLabel = findViewById(R.id.siteLabel)
         search = findViewById(R.id.search)
         status = StatusView(findViewById(R.id.status))
         side = findViewById(R.id.side)
         scrim = findViewById(R.id.scrim)
-        menuBtn = findViewById(R.id.menuBtn)
+        drawerHint = findViewById(R.id.drawerHint)
+        menuTrigger = findViewById(R.id.menuTrigger)
+        menuTriggerIcon = findViewById(R.id.menuTriggerIcon)
+        menuBrandDot = findViewById(R.id.menuBrandDot)
+        menuTriggerLabel = findViewById(R.id.menuTriggerLabel)
         siteTag = findViewById(R.id.siteTag)
         homeNote = findViewById(R.id.homeNote)
-        menuBtn.setOnClickListener { openDrawer() }
-        scrim.setOnClickListener { closeDrawer() }
+        profilePill = findViewById(R.id.profilePill)
+        profileDot = findViewById(R.id.profileDot)
+        profileName = findViewById(R.id.profileName)
+        heroBackdropGroup = findViewById(R.id.heroBackdropGroup)
+        heroBackdrop = findViewById(R.id.heroBackdrop)
+        heroStage = findViewById(R.id.heroStage)
+        heroKicker = findViewById(R.id.heroKicker)
+        heroTitle = findViewById(R.id.heroTitle)
+        heroMetaRow = findViewById(R.id.heroMetaRow)
+        heroImdb = findViewById(R.id.heroImdb)
+        heroBadge = findViewById(R.id.heroBadge)
+        heroChip = findViewById(R.id.heroChip)
+        heroExtra = findViewById(R.id.heroExtra)
+        heroSub = findViewById(R.id.heroSub)
+
+        heroBackdrop.imageAlpha = 148
+        heroKicker.text = getString(R.string.app_name).uppercase()
+        heroTitle.text = "Trang chủ"
+        heroSub.text = "◀: Mở Menu  ·  OK: Chọn phim"
+        menuTriggerIcon.imageTintList = colorStateOf(R.color.text_on_focus)
+        menuTrigger.setOnClickListener { if (navOpen) closeNav(restoreFocus = true) else openNav(rememberFocus = true) }
+        profilePill.setOnClickListener { picker.show(gate = false) }
+        scrim.setOnClickListener { closeNav(restoreFocus = true) }
+
         bottomDock = findViewById(R.id.bottomDock)
         dockHome = findViewById(R.id.dockHome)
         dockSearch = findViewById(R.id.dockSearch)
@@ -157,9 +250,10 @@ class MainActivity : BaseActivity() {
         dockSearch.setOnClickListener { openDockKind(Kind.SEARCH) }
         dockHistory.setOnClickListener { openDockKind(Kind.HISTORY) }
         dockSettings.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+
         grid.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
-                if (!Screen.narrow(this@MainActivity) || drawerOpen) return
+                if (!Screen.narrow(this@MainActivity) || navOpen) return
                 if (dy > 10 && !dockHidden) {
                     dockHidden = true
                     bottomDock.animate().translationY(dp(96).toFloat()).alpha(0f).setDuration(180).start()
@@ -172,12 +266,16 @@ class MainActivity : BaseActivity() {
 
         menu.layoutManager = LinearLayoutManager(this)
         menu.adapter = menuAdapter
+        menu.itemAnimator = null
+        menu.setHasFixedSize(true)
 
         grid.layoutManager = GridLayoutManager(this, gridAdapter.spanCount).apply { spanSizeLookup = gridAdapter.spanLookup }
         grid.adapter = gridAdapter
         grid.itemAnimator = null
-        // Lưới cố định khung: thêm trang mới không bắt cả màn hình đo lại
         grid.setHasFixedSize(true)
+        gridAdapter.onStripLeftBoundary = {
+            if (!Screen.narrow(this) && !navOpen && !picker.shown) openNav(rememberFocus = true)
+        }
         applyLayout()
 
         search.leaveWithUpDown()
@@ -193,8 +291,10 @@ class MainActivity : BaseActivity() {
 
         picker = ProfilePicker(this, ::onProfilePicked) {
             // Màn chặn cửa, người đang dùng có mã PIN: chỉ quản lý người xem (không đụng cài đặt / dữ liệu của người đó)
-            startActivity(Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_SECTION, "profiles")
-                .putExtra(SettingsActivity.EXTRA_PROFILES_ONLY, picker.gate && Prefs.profile.locked))
+            startActivity(
+                Intent(this, SettingsActivity::class.java).putExtra(SettingsActivity.EXTRA_SECTION, "profiles")
+                    .putExtra(SettingsActivity.EXTRA_PROFILES_ONLY, picker.gate && Prefs.profile.locked),
+            )
         }
         PlayerActivity.pipListeners += pipChanged
         takePlayKey(intent)
@@ -245,122 +345,430 @@ class MainActivity : BaseActivity() {
         applyLayout() // điện thoại xoay ngang / dọc
     }
 
+    private fun safeHorizontalDp(narrow: Boolean) = if (narrow) 12 else 44
+
     /**
-     * Bố cục theo bề ngang màn hình. Ngang (TV, điện thoại xoay ngang): menu dọc bên trái, lưới bên phải. Điện thoại cầm
-     * dọc (giống bản iPhone): thanh trên cùng ☰ · tên mục · tên trang; bấm ☰ thì menu trượt ra từ bên trái, nền tối phía
-     * sau (chạm nền / chọn mục / Back là đóng); lưới 3 cột.
+     * Bố cục toàn chiều rộng (100% bề ngang trên TV — ngăn kéo menu nổi trượt đè lên khi mở, không co giãn lưới).
+     * Điện thoại cầm dọc giữ thanh nút ☰ nhỏ gọn + bottom dock nổi; TV ngang dùng vùng an toàn overscan 44dp / 20dp +
+     * Dynamic Cinema Hero Spotlight trên trang chủ.
      */
     private fun applyLayout() {
         val narrow = Screen.narrow(this)
-        val frame = findViewById<FrameLayout>(R.id.mainFrame)
-        val root = findViewById<LinearLayout>(R.id.mainRoot)
-        val body = findViewById<View>(R.id.body)
-        if (narrow && side.parent === root) {
-            root.removeView(side)
-            frame.addView(side) // trên lớp nền tối (scrim)
-        } else if (!narrow && side.parent !== root) {
-            frame.removeView(side)
-            root.addView(side, 0)
-        }
+        val widthDp = resources.configuration.screenWidthDp.takeIf { it > 0 }
+            ?: (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
+
         side.animate().cancel()
         scrim.animate().cancel()
-        side.translationX = 0f
-        scrim.alpha = 1f
+        val drawerW = if (narrow) minOf(dp(300), dp(widthDp.coerceAtLeast(320) - 56)) else dp(272)
+        side.layoutParams = FrameLayout.LayoutParams(drawerW, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START).apply {
+            if (narrow) setMargins(0, 0, 0, 0) else setMargins(dp(24), dp(20), 0, dp(20))
+        }
+        if (narrow) side.setBackgroundColor(colorOf(R.color.surface)) else side.setBackgroundResource(R.drawable.bg_nav_drawer)
+        side.translationX = if (navOpen) 0f else -drawerW.toFloat()
+        side.visibility = if (navOpen) View.VISIBLE else View.GONE
+        scrim.alpha = if (navOpen) 1f else 0f
+        scrim.visibility = if (navOpen) View.VISIBLE else View.GONE
+        drawerHint.visibility = if (narrow) View.GONE else View.VISIBLE
+
         if (narrow) {
-            val width = minOf(dp(300), dp(resources.configuration.screenWidthDp.coerceAtLeast(320) - 56))
-            side.layoutParams = FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START)
-            side.setBackgroundColor(colorOf(R.color.surface))
-            side.elevation = dp(16).toFloat()
-            side.visibility = if (drawerOpen) View.VISIBLE else View.GONE
-            scrim.visibility = if (drawerOpen) View.VISIBLE else View.GONE
-            scrim.elevation = dp(14).toFloat()
             bottomDock.visibility = View.VISIBLE
             bottomDock.animate().cancel()
             bottomDock.translationY = 0f
             bottomDock.alpha = 1f
             dockHidden = false
-            grid.setPadding(0, 0, 0, dp(92))
+            menuTriggerLabel.visibility = View.GONE
+            menuBrandDot.visibility = View.GONE
+            topBar.setPaddingRelative(dp(12), dp(10), dp(12), dp(8))
+            titleView.textSize = 20f
+            (search.layoutParams as LinearLayout.LayoutParams).setMargins(dp(12), dp(2), dp(12), dp(10))
         } else {
-            drawerOpen = false
-            side.layoutParams = LinearLayout.LayoutParams(dp(208), LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                setMargins(dp(12), dp(12), 0, dp(12))
-            }
-            side.setBackgroundResource(R.drawable.bg_rail)
-            side.elevation = dp(8).toFloat()
-            side.visibility = View.VISIBLE
-            scrim.visibility = View.GONE
             bottomDock.visibility = View.GONE
             dockHidden = false
-            grid.setPadding(0, 0, 0, dp(16))
+            menuTriggerLabel.visibility = View.VISIBLE
+            menuBrandDot.visibility = View.VISIBLE
+            topBar.setPaddingRelative(dp(44), dp(20), dp(44), dp(6))
+            titleView.textSize = 22f
+            (search.layoutParams as LinearLayout.LayoutParams).setMargins(dp(44), dp(4), dp(44), dp(10))
+            // Hero Stage giữ vùng chữ ~65% bên trái để ảnh nền điện ảnh toả sáng bên phải
+            val heroEndPad = dp((widthDp * 0.30f).toInt().coerceIn(140, 320))
+            heroStage.setPaddingRelative(dp(44), dp(4), heroEndPad, dp(8))
         }
         syncDock()
-        menuBtn.visibility = if (narrow) View.VISIBLE else View.GONE
-        siteTag.visibility = if (narrow) View.VISIBLE else View.GONE
-        body.padH(dp(if (narrow) 10 else 20), top = dp(if (narrow) 10 else 16))
-        titleView.textSize = if (narrow) 22f else 24f
 
-        // Số cột theo bề ngang còn lại (TV 720p/1080p thường ~960dp → 5 cột; điện thoại dọc ~400dp → 3 cột)
-        val widthDp = resources.configuration.screenWidthDp.takeIf { it > 0 }
-            ?: (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
-        val span = max(3, (widthDp - if (narrow) 20 else 260) / 135)
-        // Dải vuốt ngang (trang chủ tổng hợp): thấy trọn span phim và một phần phim kế (bề ngang lưới: trừ lề, màn ngang
-        // trừ cả rail nổi bên trái)
-        val stripW = (dp(widthDp - if (narrow) 20 else 260) / (span + 0.35f)).toInt()
+        // Toàn bề ngang: TV 960dp trừ 88dp overscan còn 872dp → 6 cột lưới / 6.35 thẻ trên dải ngang; điện thoại dọc → 3 cột
+        val safeHDp = safeHorizontalDp(narrow)
+        val usableDp = (widthDp - safeHDp * 2).coerceAtLeast(300)
+        val span = if (narrow) max(3, usableDp / 120) else max(4, usableDp / 140)
+        val stripW = (dp(usableDp) / (span + 0.35f)).toInt()
         val changed = span != gridAdapter.spanCount || (grid.layoutManager as GridLayoutManager).spanCount != span ||
             narrow != layoutNarrow || stripW != gridAdapter.stripCellWidth
         layoutNarrow = narrow
-        gridAdapter.stripCellWidth = stripW
-        if (changed) {
-            gridAdapter.spanCount = span
-            (grid.layoutManager as GridLayoutManager).spanCount = span
-            // Hàng Xem tiếp lấy đúng số phim một hàng; trang chủ tổng hợp xếp lại các hàng (lưới ↔ dải vuốt ngang)
-            if (mainStarted && homeToken == token) {
-                if (Prefs.homeMixOn && moreFrom == null && feedSnap != null) relayoutFeed() else refreshHead()
-            }
+        gridAdapter.spanCount = span
+        (grid.layoutManager as GridLayoutManager).spanCount = span
+        syncChromeAndGridPadding(stripW)
+        if (changed && mainStarted && homeToken == token) {
+            if (Prefs.homeMixOn && moreFrom == null && feedSnap != null) relayoutFeed() else refreshHead()
         }
-        // Giữ sẵn nhiều ô để cuộn qua lại không phải dựng lại
         grid.setItemViewCacheSize(gridAdapter.spanCount * 3)
     }
 
-    // Màn chính trên điện thoại cầm dọc: không hiện nút "Thoát" (đã có ☰; Back của điện thoại nhấn 2 lần là thoát)
+    /** Đồng bộ Hero Spotlight, thanh trên cùng và khoảng đệm lưới (dải ngang tràn viền ↔ lưới nhiều cột có lề overscan). */
+    private fun syncChromeAndGridPadding(stripW: Int = gridAdapter.stripCellWidth) {
+        val narrow = Screen.narrow(this)
+        val showHero = !narrow && onHome()
+        val isStripLayout = onHome() && strips
+        val safeH = dp(safeHorizontalDp(narrow))
+
+        heroBackdropGroup.visibility = if (showHero) View.VISIBLE else View.GONE
+        heroStage.visibility = if (showHero) View.VISIBLE else View.GONE
+        titleView.visibility = if (showHero) View.GONE else View.VISIBLE
+        topSpacer.visibility = if (showHero) View.VISIBLE else View.GONE
+        homeNote.visibility = if (showHero && Prefs.homeMixOn) View.VISIBLE else View.GONE
+        siteTag.visibility = if (narrow || !showHero) View.VISIBLE else View.GONE
+        profilePill.visibility = if (narrow) View.GONE else View.VISIBLE
+        menuTriggerLabel.text = if (showHero) getString(R.string.app_name) else "${getString(R.string.app_name)} · Menu"
+
+        val padBottom = dp(if (narrow) 92 else 22)
+        if (isStripLayout) {
+            grid.setPadding(0, dp(2), 0, padBottom)
+            gridAdapter.updateStripMetrics(stripW, safeH)
+        } else {
+            val sidePad = (safeH - dp(5)).coerceAtLeast(0)
+            grid.setPadding(sidePad, dp(8), sidePad, padBottom)
+            gridAdapter.updateStripMetrics(stripW, 0)
+        }
+    }
+
+    // Màn chính trên điện thoại cầm dọc: không hiện nút "Thoát" (đã có ☰ và nút Back)
     override val touchBackHidden get() = Screen.narrow(this)
 
-    /** Đang chạm: nút "Thoát" nổi ở góc phải trên — dòng trạng thái trang chủ chừa chỗ cho khỏi bị che. */
-    override fun onTouchUiChanged(active: Boolean) {
-        if (!::homeNote.isInitialized) return
-        (homeNote.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-            val end = if (active && !Screen.narrow(this)) dp(96) else dp(8)
-            if (lp.marginEnd != end) {
-                lp.marginEnd = end
-                homeNote.layoutParams = lp
+    // ---- Ngăn kéo điều hướng ẩn / trượt (TV & điện thoại) ----
+
+    private fun drawerWidthPx(): Int {
+        val lpW = side.layoutParams?.width ?: 0
+        return if (lpW > 0) lpW else side.width.takeIf { it > 0 } ?: dp(272)
+    }
+
+    private fun openNav(rememberFocus: Boolean = true) {
+        if (navOpen || picker.shown) return
+        if (rememberFocus) {
+            val cur = currentFocus
+            lastContentFocus = if (cur != null && isDescendantOf(cur, bodyView)) WeakReference(cur) else null
+            lastContentKey = focusedKey()
+        } else {
+            lastContentFocus = null
+            lastContentKey = null
+        }
+        navOpen = true
+        bodyView.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        val offX = -(drawerWidthPx() + dp(32)).toFloat()
+        scrim.animate().cancel()
+        scrim.alpha = 0f
+        scrim.visibility = View.VISIBLE
+        scrim.animate().alpha(1f).setDuration(160L).setInterpolator(navInterpolator).start()
+
+        side.animate().cancel()
+        side.visibility = View.VISIBLE
+        side.translationX = offX
+        side.animate().translationX(0f).setDuration(180L).setInterpolator(navInterpolator).start()
+
+        val activeIdx = menuAdapter.items.indexOf(menuAdapter.active)
+            .takeIf { it >= 0 }
+            ?: menuAdapter.items.indexOfFirst { it.kind != Kind.HEADER }.coerceAtLeast(0)
+        (menu.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(max(0, activeIdx - 3), 0)
+        menu.post {
+            if (!navOpen) return@post
+            val target = menu.findViewHolderForAdapterPosition(activeIdx)?.itemView
+                ?: (0 until menu.childCount).map { menu.getChildAt(it) }.firstOrNull { it.isFocusable }
+            target?.focusForRemote()
+        }
+    }
+
+    private fun closeNav(restoreFocus: Boolean = true) {
+        if (!navOpen) return
+        navOpen = false
+        bodyView.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        val offX = -(drawerWidthPx() + dp(32)).toFloat()
+        scrim.animate().cancel()
+        scrim.animate().alpha(0f).setDuration(150L).withEndAction {
+            if (!navOpen) scrim.visibility = View.GONE
+        }.start()
+
+        side.animate().cancel()
+        side.animate().translationX(offX).setDuration(150L).setInterpolator(navInterpolator).withEndAction {
+            if (!navOpen) side.visibility = View.GONE
+        }.start()
+
+        val savedView = lastContentFocus?.get()
+        val savedKey = lastContentKey
+        lastContentFocus = null
+        lastContentKey = null
+        if (!restoreFocus) return
+
+        bodyView.post {
+            if (navOpen || picker.shown) return@post
+            when {
+                savedView != null && savedView.isAttachedToWindow && savedView.isShown && savedView.isFocusable -> {
+                    savedView.focusForRemote()
+                }
+                savedKey != null -> focusKeyAfterSubmit(savedKey)
+                else -> focusContentFallback()
             }
         }
     }
 
-    private fun openDrawer() {
-        if (!Screen.narrow(this) || drawerOpen) return
-        drawerOpen = true
-        scrim.animate().cancel()
-        scrim.alpha = 0f
-        scrim.visibility = View.VISIBLE
-        scrim.animate().alpha(1f).setDuration(200).start()
-        side.animate().cancel()
-        side.visibility = View.VISIBLE
-        side.translationX = -side.layoutParams.width.toFloat()
-        side.animate().translationX(0f).setDuration(200).start()
-        val i = menuAdapter.items.indexOf(menuAdapter.active).coerceAtLeast(0)
-        // Mục đang chọn ở gần đầu, vẫn thấy vài mục trước nó (vd đang ở Tìm kiếm vẫn thấy Trang chủ, Người xem)
-        (menu.layoutManager as LinearLayoutManager).scrollToPositionWithOffset(max(0, i - 3), 0)
-        if (!TouchUi.active) menu.post { menu.findViewHolderForAdapterPosition(i)?.itemView?.focusForRemote() }
+    private fun focusContentFallback() {
+        if (search.visibility == View.VISIBLE) {
+            search.focusForRemote()
+            return
+        }
+        val first = gridAdapter.firstFilmPosition()
+        if (first >= 0) {
+            val h = grid.findViewHolderForAdapterPosition(first)
+            if (h is FilmGridAdapter.StripHolder) {
+                val cell = h.list.findViewHolderForAdapterPosition(0)?.itemView
+                if (cell != null) {
+                    cell.focusForRemote()
+                    return
+                }
+            } else if (h != null) {
+                h.itemView.focusForRemote()
+                return
+            }
+        }
+        if (!TouchUi.active) menuTrigger.focusForRemote()
     }
 
-    private fun closeDrawer() {
-        if (!drawerOpen) return
-        drawerOpen = false
-        scrim.animate().alpha(0f).setDuration(180).withEndAction { if (!drawerOpen) scrim.visibility = View.GONE }.start()
-        side.animate().translationX(-side.width.toFloat()).setDuration(180)
-            .withEndAction { if (!drawerOpen) side.visibility = View.GONE }.start()
-        if (!TouchUi.active) menuBtn.focusForRemote()
+    private fun isDescendantOf(child: View, parent: View): Boolean {
+        var p: View? = child
+        while (p != null) {
+            if (p === parent) return true
+            p = p.parent as? View
+        }
+        return false
+    }
+
+    /** Kiểm tra xem view đang có tiêu điểm có nằm sát mép trái nội dung không (nhấn ◀ để mở ngăn kéo TV). */
+    private fun isAtLeftBoundary(v: View?): Boolean {
+        if (v == null) return false
+        if (v === menuTrigger || v.id == R.id.statusRetry) return true
+        if (v === search) return search.selectionStart <= 0 && search.selectionEnd <= 0
+        // Đang trong dải ngang (StripList)?
+        var cur: View? = v
+        var strip: StripList? = null
+        var stripChild: View? = null
+        while (cur != null && cur !== bodyView) {
+            val p = cur.parent as? View
+            if (p is StripList) {
+                strip = p
+                stripChild = cur
+                break
+            }
+            cur = p
+        }
+        if (strip != null && stripChild != null) {
+            return strip.getChildAdapterPosition(stripChild) == 0
+        }
+        // Đang là ô trực tiếp trong lưới (GridLayoutManager)?
+        cur = v
+        var gridChild: View? = null
+        while (cur != null && cur !== bodyView) {
+            val p = cur.parent as? View
+            if (p === grid) {
+                gridChild = cur
+                break
+            }
+            cur = p
+        }
+        if (gridChild != null) {
+            val pos = grid.getChildAdapterPosition(gridChild)
+            if (pos >= 0) return gridAdapter.spanLookup.getSpanIndex(pos, gridAdapter.spanCount) == 0
+        }
+        return false
+    }
+
+    override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        keyUsed(e)
+        if (PlayerActivity.mediaKey(e)) return true
+        if (escapeAsBack(e)) return true
+        if (!picker.shown && !Screen.narrow(this)) {
+            if (navOpen) {
+                if (e.action == KeyEvent.ACTION_DOWN) {
+                    when (e.keyCode) {
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            closeNav(restoreFocus = true)
+                            return true
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> return true // khóa mép trái ngăn kéo
+                    }
+                }
+            } else if (e.action == KeyEvent.ACTION_DOWN && e.keyCode == KeyEvent.KEYCODE_DPAD_LEFT && isAtLeftBoundary(currentFocus)) {
+                openNav(rememberFocus = true)
+                return true
+            }
+        }
+        if (super.dispatchKeyEvent(e)) return true
+        // Phím MENU không bị thẻ phim (sửa hàng / xoá) chặn → bật / tắt ngăn kéo điều hướng
+        if (!picker.shown && e.keyCode == KeyEvent.KEYCODE_MENU) {
+            if (e.action == KeyEvent.ACTION_UP) {
+                if (navOpen) closeNav(restoreFocus = true) else openNav(rememberFocus = true)
+            }
+            return true
+        }
+        return false
+    }
+
+    // ---- Dynamic Cinema Hero Spotlight (TV Home) ----
+
+    private fun onCellFocused(row: GridRow) {
+        if (Screen.narrow(this) || !onHome()) return
+        if (row == heroRow) return
+        heroRow = row
+        mainHandler.removeCallbacks(heroUpdate)
+        mainHandler.postDelayed(heroUpdate, HERO_DEBOUNCE_MS)
+    }
+
+    private fun seedHero(rows: List<GridRow>) {
+        if (Screen.narrow(this) || !onHome()) return
+        val first = findFirstHeroCandidate(rows) ?: return
+        val cur = heroRow
+        if (cur == null || !containsRow(rows, cur)) {
+            heroRow = first
+            mainHandler.removeCallbacks(heroUpdate)
+            renderHero(first)
+        }
+    }
+
+    private fun findFirstHeroCandidate(rows: List<GridRow>): GridRow? {
+        for (r in rows) {
+            when (r) {
+                is FilmRow, is ChannelCell -> return r
+                is StripRow -> r.cells.firstOrNull { it is FilmRow || it is ChannelCell }?.let { return it }
+                else -> Unit
+            }
+        }
+        return null
+    }
+
+    private fun containsRow(rows: List<GridRow>, target: GridRow): Boolean {
+        val tk = keyOf(target) ?: return false
+        for (r in rows) {
+            if (keyOf(r) == tk) return true
+            if (r is StripRow && r.cells.any { keyOf(it) == tk }) return true
+        }
+        return false
+    }
+
+    private fun rowTitleFor(rowId: String?): String? {
+        if (rowId == null) return null
+        val match = gridAdapter.items.firstOrNull { (it as? HeaderRow)?.row == rowId } as? HeaderRow
+        if (match != null) return match.title
+        return when (rowId) {
+            "new-eps" -> "Có tập mới"
+            "continue" -> "Xem tiếp"
+            else -> HomeFeed.TV_ROWS.firstOrNull { it.first == rowId }?.second
+        }
+    }
+
+    private fun renderHero(row: GridRow) {
+        if (isFinishing || isDestroyed || Screen.narrow(this) || !onHome()) return
+        when (row) {
+            is FilmRow -> {
+                val f = row.film
+                val kicker = when {
+                    row.resume -> "XEM TIẾP"
+                    row.follow -> "PHIM THEO DÕI"
+                    else -> rowTitleFor(row.row)?.uppercase() ?: "NỔI BẬT"
+                }
+                heroKicker.text = kicker
+                heroTitle.text = f.title
+
+                val imdbText = f.imdb?.label
+                heroImdb.text = imdbText
+                heroImdb.visibility = if (imdbText.isNullOrEmpty()) View.GONE else View.VISIBLE
+
+                heroBadge.text = f.badge
+                heroBadge.visibility = if (f.badge.isNullOrEmpty()) View.GONE else View.VISIBLE
+
+                heroChip.text = row.chip
+                heroChip.visibility = if (row.chip.isNullOrEmpty()) View.GONE else View.VISIBLE
+
+                val extra = buildFilmExtra(row)
+                heroExtra.text = extra
+                heroExtra.visibility = if (extra.isEmpty()) View.GONE else View.VISIBLE
+                heroMetaRow.visibility = if (
+                    heroImdb.visibility == View.VISIBLE || heroBadge.visibility == View.VISIBLE ||
+                    heroChip.visibility == View.VISIBLE || heroExtra.visibility == View.VISIBLE
+                ) View.VISIBLE else View.GONE
+
+                val prog = gridAdapter.progressOf(f.url)
+                val cachedDesc = Site.cachedDetail(f.url)?.description?.trim()?.takeIf { it.isNotEmpty() }
+                heroSub.text = when {
+                    row.resume && prog > 0 -> "Đang xem dở $prog%  ·  OK: Xem tiếp ngay  ·  ◀: Mở Menu"
+                    cachedDesc != null -> cachedDesc
+                    else -> "OK: Xem chi tiết  ·  ◀: Mở Menu  ·  Giữ OK / Menu: Tuỳ chọn hàng"
+                }
+                loadHeroBackdrop(f.poster)
+            }
+            is ChannelCell -> {
+                val c = row.ch
+                val now = nowSec()
+                heroKicker.text = "TRUYỀN HÌNH  ·  ${c.group.uppercase()}"
+                heroTitle.text = if (c.num.isEmpty()) c.name else "${c.num}  ${c.name}"
+                heroImdb.visibility = View.GONE
+                val matchLine = IptvParse.matchLine(c.kick, c.dur, c.nolink, now)
+                val prog = c.progs.nowAt(now)
+                val next = c.progs.nextAt(now)
+                val pill = when {
+                    matchLine != null -> matchLine
+                    c.radio -> "Radio"
+                    c.vod -> "VOD"
+                    else -> "Trực tiếp"
+                }
+                heroBadge.text = pill
+                heroBadge.visibility = View.VISIBLE
+                heroChip.visibility = View.GONE
+                heroExtra.text = prog?.let { "${IptvParse.clock(it.s)}–${IptvParse.clock(it.e)}  ·  ${it.t}" }.orEmpty()
+                heroExtra.visibility = if (heroExtra.text.isNotEmpty()) View.VISIBLE else View.GONE
+                heroMetaRow.visibility = View.VISIBLE
+                heroSub.text = next?.let { "Tiếp theo: ${IptvParse.clock(it.s)} ${it.t}" }
+                    ?: "OK: Phát kênh ngay  ·  ◀: Mở Menu"
+            }
+            is MoreRow -> {
+                heroKicker.text = "DANH SÁCH ĐẦY ĐỦ"
+                heroTitle.text = row.title
+                heroImdb.visibility = View.GONE
+                heroBadge.text = when {
+                    row.tv -> "Truyền hình"
+                    row.count > 0 -> "${row.count} phim"
+                    else -> "Xem tất cả"
+                }
+                heroBadge.visibility = View.VISIBLE
+                heroChip.visibility = View.GONE
+                heroExtra.visibility = View.GONE
+                heroMetaRow.visibility = View.VISIBLE
+                heroSub.text = "OK: Mở toàn bộ danh sách  ·  ◀: Mở Menu"
+            }
+            else -> Unit
+        }
+    }
+
+    private fun buildFilmExtra(row: FilmRow): String {
+        val parts = ArrayList<String>(4)
+        val year = row.links.firstNotNullOfOrNull { it.year }
+        if (year != null) parts += year.toString()
+        val tags = row.links.firstNotNullOfOrNull { it.tags }
+        if (tags != null) {
+            tags.countries.take(1).forEach { parts += ApiSite.countryName(it) }
+            tags.genres.take(3).forEach { parts += ApiSite.genreName(it) }
+        }
+        return parts.joinToString(" · ")
+    }
+
+    private fun loadHeroBackdrop(url: String?) {
+        if (url.isNullOrBlank() || url == heroBackdropUrl) return
+        heroBackdropUrl = url
+        ImageLoader.load(heroBackdrop, url, maxWidth = 480)
     }
 
     private fun startMain() {
@@ -369,27 +777,12 @@ class MainActivity : BaseActivity() {
         showSiteLabel()
         rebuildMenu()
         onMenu(homeEntry())
-        warmWebViewOnce()
-    }
-
-    /** Nạp sẵn thư viện Chromium của WebView một lần khi màn chính đã rảnh để lần phát phim đầu nhanh hơn. */
-    private fun warmWebViewOnce() {
-        if (webWarmed) return
-        webWarmed = true
-        mainHandler.postDelayed({
-            if (isFinishing || isDestroyed) return@postDelayed
-            android.os.Looper.myQueue().addIdleHandler {
-                if (!isFinishing && !isDestroyed) {
-                    runCatching { android.webkit.WebView(applicationContext).destroy() }
-                }
-                false
-            }
-        }, 1500)
     }
 
     private fun homeEntry() = menuAdapter.items.first { it.kind == Kind.HOME }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(heroUpdate)
         PlayerActivity.pipListeners -= pipChanged
         searchRun = null
         super.onDestroy()
@@ -415,20 +808,20 @@ class MainActivity : BaseActivity() {
     override fun onResume() {
         super.onResume()
         if (waitingDisclaimer) {
-            if (Disclaimer.needed()) return // chưa đồng ý (vd quay lại từ màn khác): màn miễn trừ vẫn ở trên
+            if (Disclaimer.needed()) return
             waitingDisclaimer = false
             begin()
         }
         Updater.autoCheck(this)
         SyncNet.onApplied = ::syncApplied
-        SyncNet.syncSoon(1500) // đồng bộ trong nhà (đã ghép máy): mở app, xem xong quay ra
+        SyncNet.syncSoon(1500)
         // Quay lại app sau ≥ 30 phút không dùng: hỏi lại người xem (TV dùng chung cả nhà)
         if (ProfileUi.mustPick || (AppUse.idleReturn(this) && ProfileUi.mustAsk())) {
             ProfileUi.mustPick = false
             picker.show(gate = true)
         }
         if (picker.shown) {
-            picker.refresh() // vừa thêm / sửa người xem trong Cài đặt
+            picker.refresh()
             return
         }
         if (!mainStarted) {
@@ -443,13 +836,10 @@ class MainActivity : BaseActivity() {
             (loadedBase != null && (loadedBase != Prefs.baseUrl || loadedProxy != Prefs.proxyConfig())) ||
             (loadedMix != null && loadedMix != Prefs.homeMixOn) || (loadedKids != null && loadedKids != Prefs.kids)
         ) {
-            // Đổi người xem, link trang, proxy hoặc kiểu trang chủ trong Cài đặt → tải lại từ đầu
             reloadSite()
         } else if (homeToken == token && moreFrom == null && loadedRows != null && loadedRows != rowsSignature()) {
-            // Vừa bật / tắt / đổi thứ tự các hàng trong Cài đặt: hiện ngay theo thứ tự mới (bản lưu), tải thêm hàng vừa bật
             showHome()
         } else if (homeToken == token && moreFrom == null && Prefs.homeMixOn && System.currentTimeMillis() - feedAt > FEED_REFRESH) {
-            // Trang chủ tổng hợp mở lâu (xem phim xong quay ra sau 20 phút): làm mới
             showHome()
         } else if (active?.kind == Kind.HISTORY) {
             showHistory(focusFirst = false)
@@ -458,10 +848,8 @@ class MainActivity : BaseActivity() {
         } else if (homeToken == token) {
             refreshHead()
         }
-        // Mở phim có tập mới rồi quay ra: số "mới" trên menu đổi theo; tên người xem / phim thu nhỏ cũng vậy
         refreshMenu()
         if (homeToken == token || active?.kind == Kind.FOLLOWS) Follows.check(this, done = ::onFollowsChecked)
-        // Xem kênh xong quay ra / đổi yêu thích trong màn Truyền hình: hàng Truyền hình mới (kênh vừa xem, chương trình đang phát)
         Iptv.listen(tvChanged)
         if (onHome()) loadTv()
     }
@@ -474,7 +862,7 @@ class MainActivity : BaseActivity() {
         when {
             !mainStarted -> startMain()
             changed -> reloadSite()
-            else -> focusMenu()
+            else -> focusContentFallback()
         }
         if (changed) toast("Người xem: ${p.name}")
         runPendingPlay()
@@ -488,29 +876,31 @@ class MainActivity : BaseActivity() {
             return
         }
         picker.hide()
-        if (!mainStarted) startMain() else focusMenu()
+        if (!mainStarted) startMain() else focusContentFallback()
         runPendingPlay()
     }
 
-    private fun focusMenu() {
-        if (Screen.narrow(this)) {
-            if (!TouchUi.active) menuBtn.focusForRemote()
-            return
-        }
-        val i = menuAdapter.items.indexOf(menuAdapter.active).coerceAtLeast(0)
-        menu.scrollToPosition(i)
-        menu.post { menu.findViewHolderForAdapterPosition(i)?.itemView?.focusForRemote() }
-    }
-
-    /** Tên trang đang dùng, kèm "proxy" khi đang bật proxy SOCKS5 (để nhớ là app đang đi qua proxy). */
+    /** Tên trang đang dùng + thông tin người xem trên thanh trên cùng. */
     private fun showSiteLabel() {
-        siteLabel.text = Site.hostOf(Prefs.baseUrl)?.let(Site::displayName) + (if (AppProxy.active) "  ·  proxy" else "") +
+        val siteText = (Site.hostOf(Prefs.baseUrl)?.let(Site::displayName) ?: "") +
+            (if (AppProxy.active) "  ·  proxy" else "") +
             if (Prefs.privateMode) "  ·  xem riêng" else ""
-        siteTag.text = siteLabel.text
+        siteLabel.text = siteText
+        siteTag.text = siteText
+        val p = Prefs.profile
+        profileName.text = p.name
+        profileDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(ProfileUi.color(p))
+            setStroke(dp(1), Color.WHITE)
+        }
     }
 
     private fun reloadSite() {
         loadedProfile = Prefs.profileId
+        heroRow = null
+        heroBackdropUrl = null
+        heroBackdrop.setImageDrawable(null)
         showSiteLabel()
         categories = emptyList()
         rebuildMenu()
@@ -523,7 +913,6 @@ class MainActivity : BaseActivity() {
      */
     private fun pickSite() {
         val sites = Prefs.sites
-        // Cuối danh sách: thêm lại trang mẫu đã xoá (vd phimmois.fun), thêm trang khác bằng tên miền
         val missing = Prefs.missingPresets
         val names = sites.map { Site.hostOf(it) ?: it }
         val checks = arrayOfNulls<Result<SiteCheck>>(sites.size)
@@ -532,9 +921,8 @@ class MainActivity : BaseActivity() {
                 missing.map { "＋ Thêm lại: ${Site.hostOf(it) ?: it}" } + "＋ Thêm trang khác…"
             ).toMutableList()
         val adapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_single_choice, labels) {
-            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup): View {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as android.widget.CheckedTextView
-                // Dòng «＋ Thêm…» là lệnh chứ không phải một lựa chọn: bỏ nút tròn (giữ lại để dùng lại view)
                 if (v.tag == null) v.tag = v.checkMarkDrawable ?: return v
                 v.checkMarkDrawable = if (position < sites.size) v.tag as android.graphics.drawable.Drawable else null
                 return v
@@ -542,8 +930,8 @@ class MainActivity : BaseActivity() {
         }
         val dialog = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Chọn trang phim")
-            .setSingleChoiceItems(adapter, sites.indexOf(Prefs.baseUrl)) { dialog, which ->
-                dialog.dismiss()
+            .setSingleChoiceItems(adapter, sites.indexOf(Prefs.baseUrl)) { d, which ->
+                d.dismiss()
                 when {
                     which < sites.size -> if (sites[which] != Prefs.baseUrl) {
                         Prefs.baseUrl = sites[which]
@@ -569,7 +957,6 @@ class MainActivity : BaseActivity() {
 
     /** Thêm trang vào danh sách rồi chuyển sang trang đó. */
     private fun useNewSite(url: String) {
-        // Đã có trang cùng tên máy chủ (gõ thêm www. / http://): dùng luôn mục cũ, không thêm trùng
         val had = Prefs.sites.firstOrNull { SitePaste.key(it) == SitePaste.key(url) }
         val site = had ?: url
         Prefs.addSite(site)
@@ -596,7 +983,7 @@ class MainActivity : BaseActivity() {
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
             leaveWithUpDown()
         }
-        val box = android.widget.FrameLayout(this).apply {
+        val box = FrameLayout(this).apply {
             setPadding(dp(24), dp(8), dp(24), 0)
             addView(input)
         }
@@ -612,7 +999,6 @@ class MainActivity : BaseActivity() {
             val split = Prefs.splitSites(text)
             when {
                 split.sites.isEmpty() -> input.showError(SitePaste.noneText(0))
-                // Một trang: như trước — thêm (nếu chưa có) rồi chuyển sang trang đó
                 split.sites.size == 1 -> {
                     hideKeyboard(input)
                     d.dismiss()
@@ -660,6 +1046,7 @@ class MainActivity : BaseActivity() {
                         syncDock()
                         titleView.text = c.title
                         search.visibility = View.GONE
+                        moreFrom = null
                         showList(c.url)
                     }
                     .show()
@@ -703,31 +1090,32 @@ class MainActivity : BaseActivity() {
 
     private fun menuEntries(): List<Entry> {
         val items = mutableListOf<Entry>()
-        // Phim đang thu nhỏ ở góc màn hình (hình trong hình): phóng to / tắt bằng remote
         PlayerActivity.pipTitle?.let {
             items += Entry("▶ Phóng to: $it", Kind.PIP_EXPAND)
             items += Entry("✕ Tắt phim thu nhỏ", Kind.PIP_CLOSE)
         }
-        // Người xem đang dùng — chọn để đổi / thêm người (hiện cả khi mới có một người, cho dễ thấy tính năng)
         items += Entry("Người xem: ${Prefs.profile.name}", Kind.PROFILE)
         items += Entry("Trang chủ", Kind.HOME)
         items += Entry("Tìm kiếm", Kind.SEARCH)
         items += Entry("Lịch sử xem", Kind.HISTORY)
         items += Entry(followsTitle(), Kind.FOLLOWS)
         items += Entry("Điểm IMDb cao", Kind.IMDB)
-        // Truyền hình / radio: danh sách kênh M3U người xem tự thêm (TvActivity)
         items += Entry("Truyền hình · Radio", Kind.TV)
-        categories.forEach { items += Entry(it.title, Kind.CATEGORY, it.url) }
-        // Trang kiểu PhimMoi / trang API (mephim): đủ thể loại / quốc gia của bộ lọc (menu trang chỉ có vài mục)
-        if (NextSite.isKnown(Prefs.baseUrl) || ApiSite.isKnown(Prefs.baseUrl)) {
-            items += Entry("Thể loại…", Kind.FILTER, "genre")
-            // dexter.pw không lọc theo nước: mục thứ hai là thập niên
-            items += Entry(if (Dexter.isSite(Prefs.baseUrl)) "Thập niên…" else "Quốc gia…", Kind.FILTER, "country")
+
+        val hasFilter = NextSite.isKnown(Prefs.baseUrl) || ApiSite.isKnown(Prefs.baseUrl)
+        if (categories.isNotEmpty() || hasFilter) {
+            val hostLabel = Site.hostOf(Prefs.baseUrl)?.let(Site::displayName)?.uppercase() ?: "DANH MỤC"
+            items += Entry("DANH MỤC · $hostLabel", Kind.HEADER)
+            categories.forEach { items += Entry(it.title, Kind.CATEGORY, it.url) }
+            if (hasFilter) {
+                items += Entry("Thể loại…", Kind.FILTER, "genre")
+                items += Entry(if (Dexter.isSite(Prefs.baseUrl)) "Thập niên…" else "Quốc gia…", Kind.FILTER, "country")
+            }
         }
+        items += Entry("TIỆN ÍCH", Kind.HEADER)
         items += Entry("Đổi trang phim", Kind.SITE)
         items += Entry("Duyệt web", Kind.WEB)
         items += Entry("Xoá dữ liệu web", Kind.CLEAR)
-        // Mã Downloader + mã QR để người quen tự cài app lên tivi của họ (Invite.kt)
         items += Entry(Invite.TITLE, Kind.INVITE)
         items += Entry("Cài đặt", Kind.SETTINGS)
         return items
@@ -735,7 +1123,6 @@ class MainActivity : BaseActivity() {
 
     private fun rebuildMenu() {
         val items = menuEntries()
-        // Giữ mục đang chọn (tên mục "Phim theo dõi" có thể đổi theo số tập mới)
         val active = menuAdapter.active
         menuAdapter.submit(items)
         menuAdapter.active = items.firstOrNull { it.kind == active?.kind && it.url == active?.url }
@@ -766,7 +1153,7 @@ class MainActivity : BaseActivity() {
         val dimText = colorOf(R.color.text_dim)
         fun bindTab(tab: View, iconId: Int, labelId: Int, selected: Boolean) {
             tab.isSelected = selected
-            findViewById<android.widget.ImageView>(iconId).imageTintList = if (selected) activeTint else dimTint
+            findViewById<ImageView>(iconId).imageTintList = if (selected) activeTint else dimTint
             findViewById<TextView>(labelId).apply {
                 setTextColor(if (selected) activeText else dimText)
                 setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
@@ -791,13 +1178,20 @@ class MainActivity : BaseActivity() {
             homeToken == token -> refreshHead()
         }
         if (fresh.isNotEmpty()) {
-            toast("Có tập mới: " + fresh.take(3).joinToString(", ") { "${it.title} (${it.latest})" } +
-                if (fresh.size > 3) "…" else "")
+            toast(
+                "Có tập mới: " + fresh.take(3).joinToString(", ") { "${it.title} (${it.latest})" } +
+                    if (fresh.size > 3) "…" else "",
+            )
         }
     }
 
     private fun onMenu(entry: Entry) {
-        closeDrawer()
+        if (entry.kind == Kind.HEADER) return
+        val closesOnly = entry.kind in setOf(
+            Kind.PIP_EXPAND, Kind.PIP_CLOSE, Kind.PROFILE, Kind.WEB, Kind.SETTINGS,
+            Kind.INVITE, Kind.TV, Kind.SITE, Kind.CLEAR, Kind.FILTER,
+        )
+        closeNav(restoreFocus = closesOnly)
         when (entry.kind) {
             Kind.PIP_EXPAND -> {
                 PlayerActivity.expandPip(this)
@@ -846,17 +1240,19 @@ class MainActivity : BaseActivity() {
         titleView.text = entry.title
         search.visibility = if (entry.kind == Kind.SEARCH) View.VISIBLE else View.GONE
         moreFrom = null
-        homeNote.visibility = View.GONE
         when (entry.kind) {
             Kind.HOME -> showHome()
             Kind.SEARCH -> {
                 token++
+                syncChromeAndGridPadding()
                 gridAdapter.clear()
                 status.message("Gõ tên phim cần tìm rồi nhấn OK / Enter — app tìm cùng lúc trên mọi trang trong danh sách.")
                 search.focusForRemote()
                 showKeyboard(search)
             }
-            Kind.HISTORY -> showHistory(focusFirst = true)
+            Kind.HISTORY -> {
+                showHistory(focusFirst = true)
+            }
             Kind.FOLLOWS -> {
                 showFollows(focusFirst = true)
                 Follows.check(this, done = ::onFollowsChecked)
@@ -874,8 +1270,10 @@ class MainActivity : BaseActivity() {
     private fun sortChips(): List<GridRow> = listOf(
         ChipRow("sort:new", "Mới cập nhật", !imdbSorted),
         ChipRow("sort:imdb", "Điểm IMDb cao", imdbSorted),
-        NoteRow(if (imdbSorted) "Xếp theo điểm IMDb (có tính số lượt chấm) trong khoảng 320 phim mới cập nhật của mục này."
-        else "Phim mới cập nhật — chọn «Điểm IMDb cao» để xếp theo điểm IMDb."),
+        NoteRow(
+            if (imdbSorted) "Xếp theo điểm IMDb (có tính số lượt chấm) trong khoảng 320 phim mới cập nhật của mục này."
+            else "Phim mới cập nhật — chọn «Điểm IMDb cao» để xếp theo điểm IMDb.",
+        ),
     )
 
     private fun sortList(imdb: Boolean) {
@@ -894,9 +1292,10 @@ class MainActivity : BaseActivity() {
             showMixHome()
             return
         }
-        homeNote.visibility = View.GONE
         autoFresh = emptyList()
         val t = ++token
+        homeToken = t
+        syncChromeAndGridPadding()
         val base = Prefs.baseUrl
         loadedProxy = Prefs.proxyConfig()
         nextUrl = null
@@ -925,7 +1324,10 @@ class MainActivity : BaseActivity() {
                     status.hide()
                     head = headRows()
                     homeToken = t
-                    gridAdapter.submit(head + rows, focusFirst = true)
+                    val all = head + rows
+                    syncChromeAndGridPadding()
+                    gridAdapter.submit(all, focusFirst = true)
+                    seedHero(all)
                     Follows.check(this, done = ::onFollowsChecked)
                 }
             }.onFailure {
@@ -947,23 +1349,19 @@ class MainActivity : BaseActivity() {
     }
 
     /**
-     * Trang chủ tổng hợp: 1) hiện ngay trang chủ lần trước của người xem (một tệp nhỏ), 2) lập kế hoạch ở luồng nền (đọc lịch
-     * sử, tính sở thích — TV yếu đọc JSON chậm), 3) chưa có trang lần trước thì dựng từ bản lưu từng nguồn, 4) tải mới mọi
-     * nguồn (mỗi nguồn tối đa 6 giây) rồi thay vào — ô đang chọn giữ nguyên chỗ. Nguồn lỗi / chậm ghi ở dòng trạng thái bên
-     * phải tiêu đề, không che màn hình.
+     * Trang chủ tổng hợp: 1) hiện ngay trang chủ lần trước của người xem (một tệp nhỏ), 2) lập kế hoạch ở luồng nền,
+     * 3) chưa có trang lần trước thì dựng từ bản lưu từng nguồn, 4) tải mới mọi nguồn rồi cập nhật mượt bằng DiffUtil.
      */
     private fun showMixHome() {
-        // Trang chủ đang hiện (làm mới / vừa chọn chủ đề): giữ nguyên lưới tới khi có bản mới, không vẽ lại bản lưu
         val refreshing = homeToken == token && feedSnap != null && !gridAdapter.isEmpty
         val run = FeedRun(++token, refreshing)
+        homeToken = run.t
         nextUrl = null
         loadedBase = Prefs.baseUrl
         loadedProxy = Prefs.proxyConfig()
-        homeNote.visibility = if (Screen.narrow(this)) View.GONE else View.VISIBLE
+        syncChromeAndGridPadding()
         homeNote.text = "Đang làm mới…"
-        if (run.refreshing) {
-            homeToken = run.t
-        } else {
+        if (!run.refreshing) {
             gridAdapter.clear()
             status.loading("Đang tải trang chủ…")
         }
@@ -1011,7 +1409,7 @@ class MainActivity : BaseActivity() {
 
     /**
      * Nguồn chậm (TV yếu đọc trang web mất 10–15 giây) về muộn: cứ 4 giây xem bản lưu của chúng đã mới chưa, có thì dựng lại
-     * trang (ô đang chọn giữ nguyên). Thôi sau 5 lần — dòng trạng thái ghi «chậm, dùng bản lưu».
+     * trang (DiffUtil giữ nguyên ô đang chọn). Thôi sau 5 lần — dòng trạng thái ghi «chậm, dùng bản lưu».
      */
     private fun followLate(t: Int, snap: HomeFeed.Snapshot, tries: Int) {
         if (!snap.pending) return
@@ -1030,10 +1428,10 @@ class MainActivity : BaseActivity() {
         }, LATE_STEP)
     }
 
-    /** Hiện một lần dựng trang chủ tổng hợp; first = thay cả lưới (chọn ô đầu / pendingFocus). false nếu không có gì. */
+    /** Hiện một lần dựng trang chủ tổng hợp; first = chọn ô đầu / pendingFocus. false nếu không có gì. */
     private fun showSnapshot(t: Int, snap: HomeFeed.Snapshot, first: Boolean): Boolean {
         feedSnap = snap
-        nextUrl = null // vừa từ «Xem thêm» (danh sách có trang sau) quay lại: trang chủ không tải nối
+        nextUrl = null
         autoFresh = snap.fresh
         homeNote.text = kidsNote(snap.note)
         snap.movedTo?.let { (old, new) ->
@@ -1059,11 +1457,13 @@ class MainActivity : BaseActivity() {
         status.hide()
         head = headNow
         homeToken = t
+        syncChromeAndGridPadding()
         val rows = head + body
-        val focusKey = pendingFocus ?: if (first) null else focusedKey()
+        val explicitFocus = pendingFocus
         pendingFocus = null
-        gridAdapter.submit(rows, focusFirst = first && focusKey == null)
-        if (focusKey != null) focusKeyAfterSubmit(focusKey)
+        gridAdapter.submit(rows, focusFirst = first && explicitFocus == null && !navOpen)
+        if (explicitFocus != null) focusKeyAfterSubmit(explicitFocus)
+        seedHero(rows)
         if (!snap.fromCache) Follows.check(this, done = ::onFollowsChecked)
         return true
     }
@@ -1076,7 +1476,6 @@ class MainActivity : BaseActivity() {
         val child = grid.focusedChild ?: return null
         val row = gridAdapter.items.getOrNull(grid.getChildAdapterPosition(child))
         if (row is StripRow) {
-            // Ô đang chọn nằm trong một dải vuốt ngang
             val list = child as? RecyclerView ?: return null
             val i = list.focusedChild?.let { list.getChildAdapterPosition(it) } ?: return null
             return keyOf(row.cells.getOrNull(i))
@@ -1095,7 +1494,7 @@ class MainActivity : BaseActivity() {
     private fun focusKeyAfterSubmit(key: String) {
         val rows = gridAdapter.items
         var i = rows.indexOfFirst { keyOf(it) == key }
-        var j = -1 // vị trí trong dải vuốt ngang
+        var j = -1
         if (i < 0) {
             i = rows.indexOfFirst { r -> r is StripRow && r.cells.any { keyOf(it) == key } }
             if (i >= 0) j = (rows[i] as StripRow).cells.indexOfFirst { keyOf(it) == key }
@@ -1103,12 +1502,16 @@ class MainActivity : BaseActivity() {
         if (i < 0) i = gridAdapter.firstFilmPosition()
         if (i < 0) return
         if (j >= 0) {
-            // Ô trong dải vuốt ngang. Cảm ứng: chỉ cuộn tới hàng (tiêu đề + dải), dải giữ chỗ đã vuốt tới. Remote / bàn
-            // phím: dải gắn vào lưới (ngay sau submit) thì tự cuộn tới ô và chọn ô đó
-            if (!TouchUi.active) gridAdapter.stripFocus = (gridAdapter.items[i] as StripRow).key to j
-            grid.post { (grid.layoutManager as GridLayoutManager).scrollToPositionWithOffset(max(0, i - 1), 0) }
-            // TV (menu bên trái nhận tiêu điểm khi ô cũ bị gỡ khỏi lưới): ô chưa nhận thì tìm lại tới khi được
-            if (!TouchUi.active) grid.postDelayed({ ensureStripFocus(i, j, 0) }, STRIP_FOCUS_STEP)
+            val stripKey = (rows[i] as StripRow).key
+            if (!TouchUi.active) gridAdapter.stripFocus = stripKey to j
+            grid.post {
+                (grid.layoutManager as GridLayoutManager).scrollToPositionWithOffset(max(0, i - 1), 0)
+                grid.post {
+                    val h = grid.findViewHolderForAdapterPosition(i) as? FilmGridAdapter.StripHolder ?: return@post
+                    h.list.scrollToPosition(j)
+                    h.list.post { h.list.findViewHolderForAdapterPosition(j)?.itemView?.focusForRemote() }
+                }
+            }
             return
         }
         grid.post {
@@ -1118,40 +1521,22 @@ class MainActivity : BaseActivity() {
     }
 
     /**
-     * Chọn ô thứ j của dải ở vị trí i (remote / bàn phím): ô đã gắn vào dải thì chọn; chưa thì cuộn dải tới ô đó rồi thử lại
-     * (tối đa STRIP_FOCUS_TRIES lần). Bỏ nếu người dùng đã bấm sang chỗ khác trong lưới.
-     */
-    private fun ensureStripFocus(i: Int, j: Int, tries: Int) {
-        val holder = grid.findViewHolderForAdapterPosition(i) as? FilmGridAdapter.StripHolder
-        val cell = holder?.list?.findViewHolderForAdapterPosition(j)?.itemView
-        if (cell != null && cell.hasFocus()) return
-        if (tries > 0 && grid.hasFocus()) return // đã có ô khác của lưới được chọn (người dùng bấm phím)
-        if (cell != null && cell.isLaidOut) {
-            cell.focusForRemote()
-            return
-        }
-        if (tries >= STRIP_FOCUS_TRIES) return
-        holder?.list?.scrollToPosition(j)
-        grid.postDelayed({ ensureStripFocus(i, j, tries + 1) }, STRIP_FOCUS_STEP)
-    }
-
-    /**
      * Xoay máy (cầm dọc ↔ ngang), sửa nhanh các hàng: xếp lại trang chủ tổng hợp từ lần tải gần nhất (trang chủ theo trang:
      * chỉ đầu trang), giữ ô đang chọn (focusKey).
      */
     private fun relayoutFeed(focusKey: String? = focusedKey()) {
         val snap = feedSnap
         if (snap == null || !Prefs.homeMixOn) {
-            // refreshHead chỉ giữ ô phim nằm thẳng trong lưới; đang đứng trong dải vuốt ngang (ô kênh của hàng Truyền hình, dải
-            // «Xem tiếp») thì chọn lại theo khoá — chuyển hàng: đúng ô đó; ẩn hàng: ô đầu hàng kế ("": ô phim đầu trang)
             val inStrip = grid.focusedChild?.let { gridAdapter.items.getOrNull(grid.getChildAdapterPosition(it)) } is StripRow
             refreshHead()
             if (inStrip) focusKeyAfterSubmit(focusKey ?: "")
             return
         }
         head = headRows()
-        gridAdapter.submit(head + feedRows(snap), focusFirst = false)
+        val all = head + feedRows(snap)
+        gridAdapter.submit(all, focusFirst = false)
         if (focusKey != null) focusKeyAfterSubmit(focusKey)
+        seedHero(all)
     }
 
     /** Đang ở trang chủ (không phải «Xem thêm», mục khác, kết quả tìm). */
@@ -1175,15 +1560,15 @@ class MainActivity : BaseActivity() {
             else -> arranged.firstOrNull { it.first.id == rowId }?.let { it.first.title to it.second } ?: return
         }
         if (slot == "topics") return
-        // Các hàng đang hiện (cả hàng Truyền hình), đúng thứ tự trên trang
         val shown = gridAdapter.items.mapNotNull { r ->
             val id = (r as? HeaderRow)?.row ?: return@mapNotNull null
             if (id in HomeFeed.TV_IDS || id in HomeFeed.HEAD_ROWS) id else arranged.firstOrNull { it.first.id == id }?.second
         }
         val next = nextRowKey(rowId)
-        HomeRowsUi.rowMenu(this, title, slot, shown,
+        HomeRowsUi.rowMenu(
+            this, title, slot, shown,
             changed = { hidden ->
-                loadedRows = rowsSignature() // chỉ xếp lại, không cần tải lại
+                loadedRows = rowsSignature()
                 if (hidden) relayoutFeed(next ?: "") else relayoutFeed()
             },
             closed = ::afterHomeSettings,
@@ -1208,8 +1593,7 @@ class MainActivity : BaseActivity() {
         .map { it.first }.toSet()
 
     /**
-     * Đọc các hàng Truyền hình ở luồng nền (danh sách kênh lớn / lịch phát sóng trên TV box yếu: không chặn trang chủ); khác lần
-     * trước thì xếp lại trang chủ (giữ ô đang chọn).
+     * Đọc các hàng Truyền hình ở luồng nền; khác lần trước thì xếp lại trang chủ (giữ ô đang chọn).
      */
     private fun loadTv() {
         val ids = tvIds()
@@ -1226,7 +1610,6 @@ class MainActivity : BaseActivity() {
                 relayoutFeed(focus)
             } else {
                 refreshHead()
-                // Đang đứng trên một ô kênh (vd vừa xem kênh đó quay ra — «Kênh vừa xem» đưa nó lên đầu): chọn lại đúng ô đó
                 if (focus != null && focus.startsWith("tv:")) focusKeyAfterSubmit(focus)
             }
         }
@@ -1238,15 +1621,10 @@ class MainActivity : BaseActivity() {
         if (chans.isEmpty() || id !in tvIds()) return emptyList()
         val title = HomeFeed.TV_ROWS.first { it.first == id }.second
         val more = MoreRow(id, title, 0, tv = true)
-        // Khoá dải kèm kênh đứng đầu: thứ tự đổi (vừa xem kênh khác) thì dải về đầu, không giữ chỗ đã vuốt tới của thứ tự cũ
         val key = "tv:$id:${chans.first().key}"
         return listOf(HeaderRow(title, more, row = id), StripRow(key, chans.map { ChannelCell(id, it) } + more))
     }
 
-    /**
-     * Bấm ô kênh: phát luôn. Hàng «Kênh yêu thích»: trình phát đi trong các kênh yêu thích (▲ ▼); kênh của danh sách khác
-     * («Kênh vừa xem»): đổi sang danh sách đó.
-     */
     private fun openChannel(cell: ChannelCell) {
         val c = cell.ch
         val active = Iptv.activeList?.id
@@ -1269,14 +1647,14 @@ class MainActivity : BaseActivity() {
             val hide = {
                 HomeFeed.saveRows(HomeFeed.hide(HomeFeed.rowPrefs(), slot))
                 loadedRows = rowsSignature()
-                relayoutFeed("") // "": chọn phim đầu trang
+                relayoutFeed("")
                 toast("Đã ẩn hàng «$title» — bật lại trong Cài đặt → Trang chủ → Các hàng trên trang chủ.")
             }
             if (Prefs.kids) ProfileUi.parentUnlock(this, "Mã PIN phụ huynh để sửa trang chủ") { hide() } else hide()
         }
     }
 
-    /** Các hàng phim của trang chủ tổng hợp (dưới «Có tập mới» / «Xem tiếp»): mỗi hàng một dòng, ô cuối «Xem thêm». */
+    /** Các hàng phim của trang chủ tổng hợp (dưới «Có tập mới» / «Xem tiếp»): mỗi hàng một dải ngang, ô cuối «Xem thêm». */
     private fun feedRows(snap: HomeFeed.Snapshot): List<GridRow> {
         val out = ArrayList<GridRow>()
         val span = gridAdapter.spanCount
@@ -1285,8 +1663,6 @@ class MainActivity : BaseActivity() {
             val on = Prefs.homeTopics
             HomeFeed.TOPICS.forEach { (id, label) -> out += ChipRow(id, label, id in on) }
         }
-        // Thứ tự / bật tắt theo cài đặt hiện tại của người xem (bản lưu dựng trước khi đổi cũng xếp đúng ngay); hàng Truyền hình
-        // xếp lẫn vào theo cài đặt
         val arranged = HomeFeed.arrangeSlots(snap.rows)
         for (p in HomeFeed.placeTv(arranged.map { it.second }, tvRows.keys)) {
             if (p is HomeFeed.Placed.Tv) {
@@ -1296,7 +1672,6 @@ class MainActivity : BaseActivity() {
             val row = arranged[(p as HomeFeed.Placed.Film).i].first
             val n = row.cards.size
             if (strips) {
-                // Dải vuốt ngang: tới STRIP_MAX phim; còn nữa (hoặc nguồn có trang sau) thì «Xem thêm ›» ở tiêu đề + ô cuối dải
                 val more = if (n > STRIP_MAX || row.more != null) MoreRow(row.id, row.title, if (row.more != null) 0 else n) else null
                 out += HeaderRow(row.title, more, row = row.id)
                 out += StripRow(row.id, row.cards.take(STRIP_MAX).map { FilmRow(it.film, chip = it.chip, links = it.links, row = row.id) } + listOfNotNull(more))
@@ -1305,7 +1680,6 @@ class MainActivity : BaseActivity() {
             out += HeaderRow(row.title, row = row.id)
             val show = if (n > span) row.cards.take(span - 1) else row.cards
             show.forEach { c -> out += FilmRow(c.film, chip = c.chip, links = c.links, row = row.id) }
-            // Hàng có danh sách nhiều trang của nguồn: không ghi số phim (mới tải trang đầu)
             if (n > span) out += MoreRow(row.id, row.title, if (row.more != null) 0 else n)
         }
         return out
@@ -1314,13 +1688,13 @@ class MainActivity : BaseActivity() {
     /** «Xem thêm»: cả hàng (danh sách có phân trang của nguồn nếu có, không thì mọi phim đã gộp). Back quay lại trang chủ. */
     private fun openMore(m: MoreRow) {
         if (m.key in HomeFeed.TV_IDS) {
-            // Hàng Truyền hình: màn Truyền hình (hàng yêu thích: mở sẵn nhóm «★ Yêu thích»; trận / radio: «Tất cả»)
             TvActivity.open(this, favs = m.key == "tv-favs")
             return
         }
         val row = feedSnap?.rows?.firstOrNull { it.id == m.key } ?: return
+        moreFrom = m.key
         titleView.text = row.title
-        homeNote.visibility = View.GONE
+        syncChromeAndGridPadding()
         if (row.more != null) {
             showList(row.more)
         } else {
@@ -1329,7 +1703,6 @@ class MainActivity : BaseActivity() {
             status.hide()
             gridAdapter.submit(row.cards.map { FilmRow(it.film, chip = it.chip, links = it.links) }, focusFirst = true)
         }
-        moreFrom = m.key
     }
 
     /** Back từ «Xem thêm»: dựng lại trang chủ từ lần tải gần nhất (không tải lại), chọn đúng ô «Xem thêm» vừa bấm. */
@@ -1338,7 +1711,6 @@ class MainActivity : BaseActivity() {
         moreFrom = null
         val snap = feedSnap ?: return false
         titleView.text = homeEntry().title
-        homeNote.visibility = if (Screen.narrow(this)) View.GONE else View.VISIBLE
         pendingFocus = "more:$key"
         showSnapshot(++token, snap, first = true)
         return true
@@ -1351,13 +1723,14 @@ class MainActivity : BaseActivity() {
         if (!set.add(c.id)) set.remove(c.id)
         Prefs.homeTopics = set
         pendingFocus = "chip:" + c.id
-        feedSnap?.let { showSnapshot(token, it, first = true) } // chủ đề đổi màu ngay, rồi tải các hàng theo chủ đề
+        feedSnap?.let { showSnapshot(token, it, first = true) }
         showHome()
     }
 
     private fun showList(url: String, loader: () -> FilmPage = { Site.list(url) }) {
         val t = ++token
         nextUrl = null
+        syncChromeAndGridPadding()
         val sortable = ImdbTop.canRank(url) && menuAdapter.active?.kind == Kind.CATEGORY
         if (!sortable || menuAdapter.active?.url != url) imdbSorted = false
         gridAdapter.clear()
@@ -1378,8 +1751,10 @@ class MainActivity : BaseActivity() {
                     status.hide()
                     val focus = pendingFocus
                     pendingFocus = null
-                    gridAdapter.submit(head + films.ifEmpty { listOf(NoteRow("Không có phim nào đủ lượt chấm IMDb trong mục này.")) },
-                        focusFirst = focus == null)
+                    gridAdapter.submit(
+                        head + films.ifEmpty { listOf(NoteRow("Không có phim nào đủ lượt chấm IMDb trong mục này.")) },
+                        focusFirst = focus == null,
+                    )
                     if (focus != null) focusKeyAfterSubmit(focus)
                 }
             }.onFailure { status.message("Không tải được danh sách.\n${it.friendly()}") { showList(url, loader) } }
@@ -1419,8 +1794,6 @@ class MainActivity : BaseActivity() {
     private var searchRun: SearchRun? = null
 
     private companion object {
-        private var webWarmed = false
-
         /** Hỏi cùng lúc tối đa 3 trang (TV box yếu: mỗi trang một kết nối HTTPS + đọc HTML). */
         const val SEARCH_AT_ONCE = 3
 
@@ -1437,9 +1810,8 @@ class MainActivity : BaseActivity() {
         /** Số phim tối đa một dải vuốt ngang (còn lại xem ở «Xem thêm»). */
         const val STRIP_MAX = 12
 
-        /** Tìm lại ô cần chọn trong dải: mỗi 50 ms, tối đa 20 lần (1 giây). */
-        const val STRIP_FOCUS_STEP = 50L
-        const val STRIP_FOCUS_TRIES = 20
+        /** Chờ remote dừng di chuyển 110ms mới tải ảnh nền Hero Spotlight (giữ 60fps khi lướt nhanh). */
+        const val HERO_DEBOUNCE_MS = 110L
     }
 
     /**
@@ -1453,6 +1825,7 @@ class MainActivity : BaseActivity() {
         titleView.text = "Tìm: $q (mọi trang)"
         val t = ++token
         nextUrl = null
+        syncChromeAndGridPadding()
         gridAdapter.clear()
         val sites = (listOf(Prefs.baseUrl) + Prefs.sites).distinct()
         val run = SearchRun(t, q, sites)
@@ -1469,7 +1842,6 @@ class MainActivity : BaseActivity() {
             val base = run.queue.removeFirst()
             val host = Site.hostOf(base) ?: base
             run.running += host
-            // Luồng riêng mỗi trang: trang quá giờ (kết nối còn treo tới khi Http hết thời gian chờ) không giữ chỗ trang khác
             Thread {
                 val r = runCatching { Site.search(run.query, base) }
                 mainHandler.post { siteSearched(run, host, r) }
@@ -1521,10 +1893,8 @@ class MainActivity : BaseActivity() {
         val rows = ArrayList<GridRow>()
         val fresh = Prefs.follows.filter { it.newCount > 0 }
         val followed = Prefs.follows.map { KkPhim.norm(it.title) }.toSet()
-        // Đã mở phim / xem tập mới từ lúc dựng trang (seenEp tăng) thì thôi báo
         val auto = if (!Prefs.homeMixOn) emptyList() else autoFresh.filter { (Prefs.seenEp(it.key) ?: -1.0) < it.ep && it.key !in followed }
         val strips = strips
-        // «Có tập mới» / «Xem tiếp» người xem tắt được (Cài đặt → Trang chủ → Các hàng)
         val on = HomeFeed.rowPrefs().filter { it.second }.map { it.first }.toSet()
         if ((fresh.isNotEmpty() || auto.isNotEmpty()) && "new-eps" in on) {
             rows += HeaderRow("Có tập mới", row = "new-eps")
@@ -1538,8 +1908,6 @@ class MainActivity : BaseActivity() {
             val cells = items.map { FilmRow(historyFilm(it), resume = true, removable = true) }
             if (strips) rows += StripRow("head-continue", cells) else rows += cells
         }
-        // Hàng Truyền hình (kênh vừa xem / yêu thích / trận / radio) ngay dưới «Xem tiếp», theo thứ tự cài đặt — khi trang chủ
-        // theo trang, hoặc trang chủ tổng hợp chưa có hàng phim; có hàng phim thì xếp lẫn với chúng (feedRows)
         if (!(Prefs.homeMixOn && feedSnap != null)) {
             for (p in HomeFeed.placeTv(emptyList(), tvRows.keys)) if (p is HomeFeed.Placed.Tv) rows += tvRow(p.id)
         }
@@ -1559,6 +1927,7 @@ class MainActivity : BaseActivity() {
     private fun showFollows(focusFirst: Boolean) {
         token++
         nextUrl = null
+        syncChromeAndGridPadding()
         val items = Prefs.follows.sortedByDescending { it.newCount > 0 }
         if (items.isEmpty()) {
             gridAdapter.clear()
@@ -1578,20 +1947,22 @@ class MainActivity : BaseActivity() {
 
     private fun refreshHead() {
         val rows = headRows()
-        if (rows == head) return
+        if (rows == head) {
+            gridAdapter.refreshProgress()
+            heroRow?.let(::renderHero)
+            return
+        }
         val focused = grid.focusedChild?.let { grid.getChildAdapterPosition(it) } ?: -1
-        // Đang đứng trong hàng "Xem tiếp": tiêu điểm đi theo phim (phim vừa xem lên đầu); phim bị xoá thì sang ô kế,
-        // hết phim thì về phim đầu của trang
         val focusedFilm = (head.getOrNull(focused) as? FilmRow)?.film?.url
         val target = when {
             focusedFilm == null -> -1
             else -> rows.indexOfFirst { (it as? FilmRow)?.film?.url == focusedFilm }.takeIf { it >= 0 }
                 ?: focused.coerceAtMost(rows.size - 1).takeIf { it >= 1 }
         }
-        // Đang đứng gần đầu trang (hàng đầu của trang phim) → cuộn lên cho thấy hàng "Xem tiếp" vừa đổi / vừa có
         val nearTop = focused < head.size + gridAdapter.spanCount + 1
         gridAdapter.replaceHead(head.size, rows)
         head = rows
+        seedHero(gridAdapter.items)
         grid.post {
             if (nearTop) grid.scrollToPosition(0)
             grid.post {
@@ -1653,6 +2024,7 @@ class MainActivity : BaseActivity() {
     private fun showHistory(focusFirst: Boolean) {
         token++
         nextUrl = null
+        syncChromeAndGridPadding()
         val items = Prefs.history
         if (items.isEmpty()) {
             gridAdapter.clear()
@@ -1674,27 +2046,19 @@ class MainActivity : BaseActivity() {
             closePicker()
             return
         }
-        if (drawerOpen) {
-            closeDrawer()
+        if (navOpen) {
+            closeNav(restoreFocus = true)
             return
         }
-        // Đang xem cả một hàng («Xem thêm») của trang chủ tổng hợp → quay lại trang chủ
         if (backFromMore()) return
-        // Đang ở lưới / ô tìm kiếm → quay về menu (điện thoại cầm dọc: mở ngăn kéo menu); đang ở menu → nhấn 2 lần để thoát
-        if (Screen.narrow(this) && !TouchUi.active && (grid.hasFocus() || search.hasFocus())) {
-            openDrawer()
-            return
-        }
-        // (điện thoại cầm dọc + cảm ứng: menu ẩn trong ngăn kéo — bỏ bước này, Back hai lần là thoát)
-        if (!Screen.narrow(this) && (grid.hasFocus() || search.hasFocus())) {
-            val i = menuAdapter.items.indexOf(menuAdapter.active)
-            menu.scrollToPosition(max(0, i))
-            menu.post { menu.findViewHolderForAdapterPosition(i)?.itemView?.requestFocus() }
+        // Đang ở mục phụ (Tìm kiếm, Lịch sử, Danh mục…) → quay về Trang chủ gọn gàng
+        if (mainStarted && menuAdapter.active?.kind != Kind.HOME) {
+            menuAdapter.items.firstOrNull { it.kind == Kind.HOME }?.let(::onMenu)
             return
         }
         val now = System.currentTimeMillis()
         if (now - lastBack < 2000) {
-            PlayerActivity.closeMini() // phim ở cửa sổ nhỏ trong app: thoát app là tắt luôn
+            PlayerActivity.closeMini()
             super.onBackPressed()
         } else {
             lastBack = now

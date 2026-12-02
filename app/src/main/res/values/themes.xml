@@ -82,6 +82,22 @@
         <item name="android:singleLine">true</item>
     </style>
 
+    <style name="HeroMetaPill">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">@drawable/bg_badge</item>
+        <item name="android:textColor">@color/text</item>
+        <item name="android:textSize">11.5sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:paddingStart">8dp</item>
+        <item name="android:paddingEnd">8dp</item>
+        <item name="android:paddingTop">2dp</item>
+        <item name="android:paddingBottom">2dp</item>
+        <item name="android:layout_marginEnd">8dp</item>
+        <item name="android:singleLine">true</item>
+        <item name="android:ellipsize">end</item>
+    </style>
+
     <!-- Ô nhập của mục Proxy (giống ô địa chỉ trang phim), xếp ngang theo layout_weight -->
     <style name="ProxyInput">
         <item name="android:layout_width">0dp</item>
