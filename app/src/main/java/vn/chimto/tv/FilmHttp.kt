@@ -15,6 +15,108 @@ import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Bộ nhớ đệm RAM ngắn hạn (60 giây) cho danh sách phát HLS (.m3u8 chính + bản phát đã bỏ quảng cáo):
+ * PlayPrefetch nạp trước ngay ở màn chi tiết phim để ExoPlayer phát tập đầu tiên với 0 lượt chờ mạng cho playlist.
+ */
+object FilmHlsCache {
+    internal const val TTL_MS = 60_000L
+    private const val MAX_ENTRIES = 24
+    private val RES_RE = Regex("""RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
+    private val BW_RE = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+
+    private data class Entry(val bytes: ByteArray, val at: Long)
+
+    private val entries = ConcurrentHashMap<String, Entry>()
+
+    fun get(url: String): ByteArray? {
+        if (url.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val e = entries[url] ?: return null
+        if (now - e.at > TTL_MS) {
+            entries.remove(url, e)
+            return null
+        }
+        return e.bytes
+    }
+
+    fun put(url: String, bytes: ByteArray) {
+        if (url.isBlank() || bytes.isEmpty()) return
+        val now = System.currentTimeMillis()
+        entries.entries.removeIf { now - it.value.at > TTL_MS }
+        if (entries.size >= MAX_ENTRIES && !entries.containsKey(url)) {
+            entries.entries.sortedBy { it.value.at }
+                .take((entries.size - MAX_ENTRIES + 1).coerceAtLeast(1))
+                .forEach { entries.remove(it.key) }
+        }
+        entries[url] = Entry(bytes, now)
+    }
+
+    fun clear() {
+        entries.clear()
+    }
+
+    fun prefetchMasterAndVariant(url: String, referer: String?, wantHeight: Int = Prefs.videoQuality) {
+        if (url.isBlank()) return
+        runCatching {
+            val headers = if (!referer.isNullOrBlank()) mapOf("Referer" to referer) else emptyMap()
+            val r = Http.get(url, headers)
+            val stripped = FilmHlsFilter.stripAds(r.body)
+            val bytes = stripped.toByteArray(Charsets.UTF_8)
+            put(url, bytes)
+            if (r.url.isNotBlank() && r.url != url) put(r.url, bytes)
+            val base = r.url.ifBlank { url }
+            val variantUrl = pickVariantUrl(stripped, base, wantHeight) ?: return
+            if (get(variantUrl) != null) return
+            val vr = Http.get(variantUrl, headers)
+            val vBytes = FilmHlsFilter.stripAds(vr.body).toByteArray(Charsets.UTF_8)
+            put(variantUrl, vBytes)
+            if (vr.url.isNotBlank() && vr.url != variantUrl) put(vr.url, vBytes)
+        }
+    }
+
+    internal fun pickVariantUrl(masterText: String, baseUrl: String, wantHeight: Int): String? {
+        if ("#EXT-X-STREAM-INF" !in masterText) return null
+        data class Variant(val uri: String, val height: Int, val bandwidth: Long, val order: Int)
+        val variants = ArrayList<Variant>()
+        val lines = masterText.lines()
+        var pendingInf: String? = null
+        for (rawLine in lines) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true)) {
+                pendingInf = line
+                continue
+            }
+            if (line.startsWith("#")) continue
+            val inf = pendingInf ?: continue
+            pendingInf = null
+            val res = RES_RE.find(inf)
+            val w = res?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val h = res?.groupValues?.get(2)?.toIntOrNull() ?: 0
+            val effH = if (w >= 3200) 2160 else h
+            val bw = BW_RE.find(inf)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            variants += Variant(line, effH, bw, variants.size)
+        }
+        if (variants.isEmpty()) return null
+        val chosen = when {
+            variants.size == 1 -> variants.first()
+            wantHeight >= 2160 -> variants.maxWithOrNull(compareBy<Variant> { it.height }.thenBy { it.bandwidth })!!
+            else -> {
+                val cap = if (wantHeight > 0) wantHeight else 1080
+                val fitting = variants.filter { it.height in 1..cap }
+                if (fitting.isNotEmpty()) {
+                    fitting.maxWithOrNull(compareBy<Variant> { it.height }.thenBy { it.bandwidth })!!
+                } else {
+                    variants.maxWithOrNull(compareBy<Variant> { it.height }.thenBy { it.bandwidth }) ?: variants.first()
+                }
+            }
+        }
+        return runCatching { URL(URL(baseUrl), chosen.uri).toString() }.getOrNull()
+    }
+}
 
 @OptIn(UnstableApi::class)
 class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(true), HttpDataSource {
@@ -40,15 +142,29 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
         uri = dataSpec.uri
         transferInitializing(dataSpec)
         var current = dataSpec.uri.toString()
+        val fullRead = dataSpec.position == 0L && dataSpec.length == C.LENGTH_UNSET.toLong()
+        if (fullRead && FilmHlsFilter.isPlaylist(dataSpec.uri.path, null)) {
+            FilmHlsCache.get(current)?.let { cached ->
+                code = 200
+                responseHeaders = emptyMap()
+                input = ByteArrayInputStream(cached)
+                left = cached.size.toLong()
+                opened = true
+                transferStarted(dataSpec)
+                return left
+            }
+        }
         var c: HttpURLConnection? = null
         for (hop in 0..9) {
+            val reqPath = runCatching { URL(current).path }.getOrNull() ?: dataSpec.uri.path
+            val allowGzip = fullRead && FilmHlsFilter.isPlaylist(reqPath, null)
             val proxy = AppProxy.javaProxy()
             val x = (if (proxy != null) URL(current).openConnection(proxy) else URL(current).openConnection()) as HttpURLConnection
             x.instanceFollowRedirects = false
             x.connectTimeout = 15_000
             x.readTimeout = 20_000
             x.setRequestProperty("User-Agent", Http.UA)
-            x.setRequestProperty("Accept-Encoding", "identity")
+            if (!allowGzip) x.setRequestProperty("Accept-Encoding", "identity")
             for ((k, v) in headers) x.setRequestProperty(k, v)
             for ((k, v) in extra) x.setRequestProperty(k, v)
             for ((k, v) in dataSpec.httpRequestHeaders) x.setRequestProperty(k, v)
@@ -64,9 +180,21 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
             }
             if (rc in 300..399 && rc != 304) {
                 val loc = x.getHeaderField("Location")
-                x.disconnect()
+                if (!Http.drainQuietly(x)) x.disconnect()
                 if (loc.isNullOrBlank()) break
                 current = URL(URL(current), loc).toString()
+                if (fullRead && FilmHlsFilter.isPlaylist(runCatching { URL(current).path }.getOrNull(), null)) {
+                    FilmHlsCache.get(current)?.let { cached ->
+                        uri = Uri.parse(current)
+                        code = 200
+                        responseHeaders = emptyMap()
+                        input = ByteArrayInputStream(cached)
+                        left = cached.size.toLong()
+                        opened = true
+                        transferStarted(dataSpec)
+                        return left
+                    }
+                }
                 continue
             }
             c = x
@@ -83,7 +211,7 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
         if (code !in 200..299) {
             val body = ByteArray(0)
             val h = cc.headerFields.filterKeys { it != null }
-            cc.disconnect()
+            if (!Http.drainQuietly(cc)) cc.disconnect()
             conn = null
             if (code == 416 && dataSpec.position > 0) {
                 // Đã tới cuối tệp
@@ -119,10 +247,16 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
         try {
             val ct = cc.contentType
             if (dataSpec.position == 0L && FilmHlsFilter.isPlaylist(uri?.path, ct)) {
-                replaceInput(s.readBounded(4 * 1024 * 1024).let {
+                val stripped = s.readBounded(4 * 1024 * 1024).let {
                     FilmHlsFilter.stripAds(it.toString(Charsets.UTF_8)).toByteArray(Charsets.UTF_8)
-                })
-            } else if (dataSpec.position == 0L && dataSpec.length == C.LENGTH_UNSET.toLong() &&
+                }
+                if (fullRead) {
+                    FilmHlsCache.put(current, stripped)
+                    val orig = dataSpec.uri.toString()
+                    if (orig != current) FilmHlsCache.put(orig, stripped)
+                }
+                replaceInput(stripped)
+            } else if (fullRead &&
                 !uri?.path.orEmpty().endsWith(".mp4", true) && !ct.orEmpty().startsWith("video/mp4", true)) {
                 val head = ByteArray(4)
                 var got = 0
@@ -132,23 +266,17 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
                     got += n
                 }
                 if (FilmHlsFilter.isPngHeader(head, got)) {
-                    // Stream PNG-disguised TS segments after probing at most 66KB instead of buffering up to 32MB in RAM.
-                    val probe = ByteArray(FilmHlsFilter.PNG_TS_PROBE_SIZE)
-                    head.copyInto(probe, 0, 0, got)
-                    var probeLen = got
-                    while (probeLen < probe.size) {
-                        val n = s.read(probe, probeLen, probe.size - probeLen)
-                        if (n < 0) break
-                        probeLen += n
-                    }
-                    val off = FilmHlsFilter.pngTsOffset(probe, probeLen)
+                    // Incremental probe: read 4KB first (catches <3.5KB PNG headers immediately without blocking for 66KB),
+                    // expanding to 66KB only if TS sync is not yet found.
+                    val probed = FilmHlsFilter.probePngTs(s, head, got)
+                    val off = probed.offset
                     if (off > 0 && left != C.LENGTH_UNSET.toLong()) {
                         left = (left - off).coerceAtLeast(0L)
                     }
-                    if (off < probeLen) {
-                        prefix = probe
+                    if (off < probed.length) {
+                        prefix = probed.buffer
                         prefixPos = off
-                        prefixEnd = probeLen
+                        prefixEnd = probed.length
                     }
                 } else if (got > 0) {
                     prefix = head
@@ -166,8 +294,8 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
     }
 
     private fun replaceInput(data: ByteArray) {
-        input?.close()
-        conn?.disconnect()
+        val closedOk = runCatching { input?.close() }.isSuccess
+        if (!closedOk) runCatching { conn?.disconnect() }
         conn = null
         input = ByteArrayInputStream(data)
         left = data.size.toLong()
@@ -206,8 +334,28 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
     override fun getResponseCode(): Int = code
 
     override fun close() {
-        runCatching { input?.close() }
-        runCatching { conn?.disconnect() }
+        val curInput = input
+        val curConn = conn
+        var mustDisconnect = curInput == null || left > 8192L || left == C.LENGTH_UNSET.toLong()
+        if (curInput != null) {
+            try {
+                if (left in 1L..8192L) {
+                    val scratch = ByteArray(1024)
+                    var rem = left
+                    while (rem > 0L) {
+                        val n = curInput.read(scratch, 0, minOf(scratch.size.toLong(), rem).toInt())
+                        if (n < 0) break
+                        rem -= n
+                    }
+                }
+                curInput.close()
+            } catch (_: IOException) {
+                mustDisconnect = true
+            }
+        }
+        if (mustDisconnect) {
+            runCatching { curConn?.disconnect() }
+        }
         input = null
         conn = null
         prefix = null
@@ -274,6 +422,9 @@ object FilmHlsFilter {
 
     const val PNG_TS_SCAN_LIMIT = 65_536
     const val PNG_TS_PROBE_SIZE = PNG_TS_SCAN_LIMIT + 564
+    const val PNG_TS_FAST_PROBE_SIZE = 4_096
+
+    internal class ProbeResult(val buffer: ByteArray, val length: Int, val offset: Int)
 
     fun isPngHeader(b: ByteArray, len: Int = b.size) =
         len >= 4 && b[0] == 0x89.toByte() && b[1] == 0x50.toByte() && b[2] == 0x4e.toByte() && b[3] == 0x47.toByte()
@@ -294,23 +445,59 @@ object FilmHlsFilter {
         return 0
     }
 
+    /**
+     * Incremental PNG-TS probe: reads [PNG_TS_FAST_PROBE_SIZE] (4 KB) first and returns immediately if TS sync is found
+     * (typical 1x1 PNG disguise is < 1 KB), expanding up to [PNG_TS_PROBE_SIZE] (~66 KB) only when needed.
+     */
+    internal fun probePngTs(input: InputStream, head: ByteArray, headLen: Int): ProbeResult {
+        var probe = ByteArray(minOf(PNG_TS_FAST_PROBE_SIZE, PNG_TS_PROBE_SIZE))
+        head.copyInto(probe, 0, 0, headLen)
+        var probeLen = headLen
+        var eof = false
+        while (probeLen < probe.size) {
+            val n = input.read(probe, probeLen, probe.size - probeLen)
+            if (n < 0) {
+                eof = true
+                break
+            }
+            probeLen += n
+        }
+        var off = pngTsOffset(probe, probeLen)
+        if (off == 0 && !eof && probe.size < PNG_TS_PROBE_SIZE) {
+            probe = probe.copyOf(PNG_TS_PROBE_SIZE)
+            while (probeLen < probe.size) {
+                val n = input.read(probe, probeLen, probe.size - probeLen)
+                if (n < 0) break
+                probeLen += n
+            }
+            off = pngTsOffset(probe, probeLen)
+        }
+        return ProbeResult(probe, probeLen, off)
+    }
+
     fun unwrapPngTs(data: ByteArray): ByteArray {
         val off = pngTsOffset(data, data.size)
         return if (off > 0) data.copyOfRange(off, data.size) else data
     }
 
-    /** Streaming PNG-TS unwrap: probes at most [PNG_TS_PROBE_SIZE] bytes and streams the rest without buffering the whole segment. */
+    /** Streaming PNG-TS unwrap: probes 4 KB first (up to [PNG_TS_PROBE_SIZE] if needed) and streams the rest without buffering the whole segment. */
     fun unwrapPngTsStream(input: InputStream): InputStream {
-        val probe = ByteArray(PNG_TS_PROBE_SIZE)
-        var probeLen = 0
-        while (probeLen < probe.size) {
-            val n = input.read(probe, probeLen, probe.size - probeLen)
+        val head = ByteArray(4)
+        var got = 0
+        while (got < head.size) {
+            val n = input.read(head, got, head.size - got)
             if (n < 0) break
-            probeLen += n
+            got += n
         }
-        val off = pngTsOffset(probe, probeLen)
+        val res = if (isPngHeader(head, got)) {
+            probePngTs(input, head, got)
+        } else {
+            ProbeResult(head, got, 0)
+        }
+        val probe = res.buffer
+        val probeLen = res.length
         return object : InputStream() {
-            private var pos = off
+            private var pos = res.offset
             override fun read(): Int {
                 if (pos < probeLen) return probe[pos++].toInt() and 0xFF
                 return input.read()

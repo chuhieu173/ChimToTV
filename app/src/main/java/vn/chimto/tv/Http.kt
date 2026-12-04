@@ -32,19 +32,26 @@ object Http {
         var current = url
         repeat(8) {
             val c = connection(current)
-            c.instanceFollowRedirects = false
-            c.connectTimeout = connectMs
-            c.readTimeout = readMs
-            c.setRequestProperty("User-Agent", UA)
-            c.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
-            for ((k, v) in headers) c.setRequestProperty(k, v)
-            val code = c.responseCode
-            if (code !in 300..399) return c
-            val location = c.getHeaderField("Location")
-            drainQuietly(c)
-            c.disconnect()
-            if (location.isNullOrBlank()) throw IOException("HTTP $code không có Location")
-            current = URL(URL(current), location).toString()
+            var keepOpen = false
+            try {
+                c.instanceFollowRedirects = false
+                c.connectTimeout = connectMs
+                c.readTimeout = readMs
+                c.setRequestProperty("User-Agent", UA)
+                c.setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+                for ((k, v) in headers) c.setRequestProperty(k, v)
+                val code = c.responseCode
+                if (code !in 300..399) {
+                    keepOpen = true
+                    return c
+                }
+                val location = c.getHeaderField("Location")
+                keepOpen = drainQuietly(c)
+                if (location.isNullOrBlank()) throw IOException("HTTP $code không có Location")
+                current = URL(URL(current), location).toString()
+            } finally {
+                if (!keepOpen) c.disconnect()
+            }
         }
         throw IOException("Chuyển hướng quá nhiều lần: $url")
     }
@@ -62,35 +69,52 @@ object Http {
         var current = url
         repeat(8) {
             val c = URL(current).openConnection(java.net.Proxy.NO_PROXY) as HttpURLConnection
-            c.instanceFollowRedirects = false
-            c.connectTimeout = connectMs
-            c.readTimeout = readMs
-            c.setRequestProperty("User-Agent", UA)
-            for ((k, v) in headers) c.setRequestProperty(k, v)
-            val code = c.responseCode
-            if (code !in 300..399) return c
-            val location = c.getHeaderField("Location")
-            drainQuietly(c)
-            c.disconnect()
-            if (location.isNullOrBlank()) throw IOException("HTTP $code không có Location")
-            current = URL(URL(current), location).toString()
+            var keepOpen = false
+            try {
+                c.instanceFollowRedirects = false
+                c.connectTimeout = connectMs
+                c.readTimeout = readMs
+                c.setRequestProperty("User-Agent", UA)
+                for ((k, v) in headers) c.setRequestProperty(k, v)
+                val code = c.responseCode
+                if (code !in 300..399) {
+                    keepOpen = true
+                    return c
+                }
+                val location = c.getHeaderField("Location")
+                keepOpen = drainQuietly(c)
+                if (location.isNullOrBlank()) throw IOException("HTTP $code không có Location")
+                current = URL(URL(current), location).toString()
+            } finally {
+                if (!keepOpen) c.disconnect()
+            }
         }
         throw IOException("Chuyển hướng quá nhiều lần: $url")
     }
 
-    /** Drain small redirect/error bodies so HttpURLConnection can return the socket to its keep-alive pool. */
-    internal fun drainQuietly(c: HttpURLConnection, maxBytes: Int = 8192) {
-        val stream = runCatching { if (c.responseCode >= 400) c.errorStream else c.inputStream }.getOrNull() ?: return
-        runCatching {
+    /**
+     * Drain small redirect/error bodies to EOF so HttpURLConnection can return the socket to its keep-alive pool.
+     * Returns true if the body reached EOF cleanly (socket reusable), false if truncated or failed (caller should disconnect).
+     */
+    internal fun drainQuietly(c: HttpURLConnection, maxBytes: Int = 8192): Boolean {
+        val stream = try {
+            if (c.responseCode >= 400) c.errorStream else c.inputStream
+        } catch (_: IOException) {
+            return false
+        } ?: return true
+        return try {
             stream.use { s ->
                 val buf = ByteArray(1024)
                 var total = 0
                 while (total < maxBytes) {
                     val n = s.read(buf, 0, minOf(buf.size, maxBytes - total))
-                    if (n < 0) break
+                    if (n < 0) return@use true
                     total += n
                 }
+                s.read() < 0
             }
+        } catch (_: IOException) {
+            false
         }
     }
 
@@ -141,17 +165,19 @@ object Http {
 
     private fun getOnce(url: String, headers: Map<String, String>): Response {
         val c = open(url, headers)
+        var reusable = false
         try {
             val code = c.responseCode
             if (code >= 400) {
                 val err = failure(c, code)
-                drainQuietly(c)
+                reusable = drainQuietly(c)
                 throw err
             }
             val body = c.inputStream.use { readText(it, c.contentType) }
+            reusable = true
             return Response(c.url.toString(), code, body)
         } finally {
-            c.disconnect()
+            if (!reusable) c.disconnect()
         }
     }
 
@@ -163,6 +189,7 @@ object Http {
         val webHeaders = headers + ("Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8")
         if (WebFetch.needs(url)) return WebFetch.response(url, "POST", body, webHeaders)
         val c = connection(url)
+        var reusable = false
         try {
             c.requestMethod = "POST"
             c.doOutput = true
@@ -175,13 +202,16 @@ object Http {
             val code = c.responseCode
             if (code >= 400) {
                 val e = failure(c, code)
+                reusable = drainQuietly(c)
                 if (e !is WebFetch.ChallengeError) throw IOException("Trang trả về lỗi HTTP $code")
                 WebFetch.remember(e.host)
                 return WebFetch.response(url, "POST", body, webHeaders)
             }
-            return Response(c.url.toString(), code, c.inputStream.use { readText(it, c.contentType) })
+            val respBody = c.inputStream.use { readText(it, c.contentType) }
+            reusable = true
+            return Response(c.url.toString(), code, respBody)
         } finally {
-            c.disconnect()
+            if (!reusable) c.disconnect()
         }
     }
 

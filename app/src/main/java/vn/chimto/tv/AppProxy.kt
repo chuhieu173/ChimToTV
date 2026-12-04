@@ -137,6 +137,9 @@ object AppProxy {
         }
     }
 
+    internal fun shouldBypassDirectVideoCdn(cfg: RouteConfig? = bridgeConfig): Boolean =
+        cfg == null || !cfg.proxied || cfg.sitesOnly == true
+
     private fun applyWebViewLocked(port: Int?) {
         if (port == null && !webViewSet) {
             webViewSynced = true
@@ -152,8 +155,14 @@ object AppProxy {
             pc.clearProxyOverride({ it.run() }, {})
             webViewSet = false
         } else {
-            // Không thêm luật "đi thẳng" dự phòng: proxy lỗi thì báo lỗi, không lén đi thẳng mạng nhà
-            pc.setProxyOverride(ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:$port").build(), { it.run() }, {})
+            // Không thêm luật "đi thẳng" dự phòng chung: proxy lỗi thì báo lỗi, không lén đi thẳng mạng nhà.
+            // Riêng các CDN video/player toàn cầu không bị nhà mạng chặn: chỉ cho đi thẳng (HTTP/2 + QUIC + DNS nhà mạng có ECS)
+            // khi KHÔNG bật proxy cho toàn bộ app (tức không dùng proxy, hoặc proxy ở chế độ "chỉ trang phim").
+            val builder = ProxyConfig.Builder().addProxyRule("socks5://127.0.0.1:$port")
+            if (shouldBypassDirectVideoCdn(bridgeConfig)) {
+                for (rule in DIRECT_VIDEO_CDN_RULES) builder.addBypassRule(rule)
+            }
+            pc.setProxyOverride(builder.build(), { it.run() }, {})
             webViewSet = true
         }
         webViewSynced = true

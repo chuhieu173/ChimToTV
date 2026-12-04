@@ -288,4 +288,65 @@ class Socks5BridgeTest {
         val b = Socks5Bridge({ RouteConfig(null, false, split = true) }, { emptyList() }).also { b -> closers += { b.close() } }
         assertEquals("echo:hi", call(b, "localhost"))
     }
+
+    @Test
+    fun directVideoCdnRulesAndBypassPolicy() {
+        assertTrue(isDirectVideoCdn("tiktokcdn.com"))
+        assertTrue(isDirectVideoCdn("p16-ad-site-sign-sg.tiktokcdn.com"))
+        assertTrue(isDirectVideoCdn("p16-ad-sg.ibyteimg.com."))
+        assertTrue(isDirectVideoCdn("ssl.p.jwpcdn.com"))
+        assertTrue(isDirectVideoCdn("cdnjs.cloudflare.com"))
+        assertFalse(isDirectVideoCdn("cloudflare.com"))
+        assertFalse(isDirectVideoCdn("yanhh3d.ee"))
+        assertFalse(isDirectVideoCdn("streamfree.vip"))
+        assertFalse(isDirectVideoCdn("faketiktokcdn.com"))
+        assertTrue("tiktokcdn.com" in DIRECT_VIDEO_CDN_RULES && "*.tiktokcdn.com" in DIRECT_VIDEO_CDN_RULES)
+
+        // Chỉ cho phép bypass WebView proxy khi KHÔNG bật proxy cho toàn bộ app
+        assertTrue(AppProxy.shouldBypassDirectVideoCdn(null))
+        assertTrue(AppProxy.shouldBypassDirectVideoCdn(RouteConfig(null, dns = true, split = true)))
+        assertTrue(AppProxy.shouldBypassDirectVideoCdn(RouteConfig(SocksConfig("1.2.3.4", 1080, sitesOnly = true), dns = true)))
+        assertFalse(AppProxy.shouldBypassDirectVideoCdn(RouteConfig(SocksConfig("1.2.3.4", 1080, sitesOnly = false), dns = true)))
+    }
+
+    @Test
+    fun directVideoCdnPrefersCleanSystemIpv4AndFallsBackOnBlocked() {
+        Socks5.forgetAnswers()
+        var dohCalled = 0
+        val vnEdge = InetAddress.getByName("113.171.10.65")
+        val dohEdge = InetAddress.getByName("140.248.130.73")
+
+        // DNS nhà mạng sạch → trả ngay IP biên trong nước, không gọi DoH
+        val gotClean = Socks5.resolveDirectCdn(
+            "p16-ad-site-sign-sg.tiktokcdn.com",
+            fallbackDoh = true,
+            sysLookup = { listOf(InetAddress.getByName("2606:4700::1"), vnEdge) },
+            dohLookup = { dohCalled++; listOf(dohEdge) },
+        )
+        assertEquals(listOf("113.171.10.65"), gotClean?.map { it.hostAddress })
+        assertEquals(0, dohCalled)
+
+        // DNS nhà mạng chặn (127.0.0.1 / 0.0.0.0) → tự rơi về DoH
+        val gotBlocked = Socks5.resolveDirectCdn(
+            "p16-ad-sg.ibyteimg.com",
+            fallbackDoh = true,
+            sysLookup = { listOf(InetAddress.getByName("127.0.0.1")) },
+            dohLookup = { dohCalled++; listOf(dohEdge) },
+        )
+        assertEquals(listOf("140.248.130.73"), gotBlocked?.map { it.hostAddress })
+        assertEquals(1, dohCalled)
+
+        // DNS nhà mạng trả trùng IP trang cảnh báo đã gặp ở trang phim khác → tự rơi về DoH
+        val warn = InetAddress.getByName("203.0.113.9")
+        Socks5.sharedAnswer("phimmoi.test", listOf(warn))
+        val gotWarn = Socks5.resolveDirectCdn(
+            "ssl.p.jwpcdn.com",
+            fallbackDoh = true,
+            sysLookup = { listOf(warn) },
+            dohLookup = { dohCalled++; listOf(dohEdge) },
+        )
+        assertEquals(listOf("140.248.130.73"), gotWarn?.map { it.hostAddress })
+        assertEquals(2, dohCalled)
+        Socks5.forgetAnswers()
+    }
 }

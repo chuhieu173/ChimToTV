@@ -44,12 +44,14 @@ class App : Application() {
 
     private fun prewarmDns() {
         if (!AppProxy.dohActive) return
-        val hosts = listOfNotNull(
+        val resumeHosts = Prefs.history.take(3).flatMap { listOf(it.filmUrl, it.epUrl) }.mapNotNull(Site::hostOf)
+        val siteHosts = Prefs.sites.take(6).mapNotNull(Site::hostOf)
+        val hosts = (listOfNotNull(
             "phimapi.com",
             "phimimg.com",
             "phim.nguonc.com",
             Site.hostOf(Prefs.baseUrl),
-        ).distinct()
+        ) + resumeHosts + siteHosts).distinct()
         for (h in hosts) {
             AppPools.net.execute { runCatching { Doh.resolveAll(h) } }
         }

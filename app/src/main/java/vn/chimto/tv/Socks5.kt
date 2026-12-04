@@ -64,6 +64,25 @@ internal fun baseDomain(host: String): String {
 private val SECOND_LEVEL = setOf("com", "net", "org", "edu", "gov", "co", "ac", "info", "biz", "name", "pro", "int", "health")
 
 /**
+ * Các CDN video / trình phát toàn cầu không bị nhà mạng chặn: cho phép đi thẳng (WebView ProxyConfig bypass + ưu tiên DNS
+ * nhà mạng có ECS) khi người xem KHÔNG bật proxy cho toàn bộ app, để lấy đúng máy chủ biên trong nước (VNPT / Viettel / FPT).
+ */
+internal val DIRECT_VIDEO_CDN_DOMAINS: List<String> = listOf(
+    "tiktokcdn.com", "tiktokcdn-us.com", "ibyteimg.com", "byteimg.com", "ibytedtos.com",
+    "akamaized.net", "akamaihd.net", "cloudfront.net", "jwpcdn.com", "jwplayer.com",
+    "fastly.net", "googlevideo.com", "gstatic.com", "jsdelivr.net", "cdnjs.cloudflare.com",
+)
+
+internal val DIRECT_VIDEO_CDN_RULES: List<String> =
+    DIRECT_VIDEO_CDN_DOMAINS.flatMap { listOf(it, "*.$it") }
+
+internal fun isDirectVideoCdn(host: String): Boolean {
+    val h = host.lowercase().trim().trimEnd('.')
+    if (h.isEmpty()) return false
+    return DIRECT_VIDEO_CDN_DOMAINS.any { d -> h == d || (h.length > d.length && h.endsWith(".$d")) }
+}
+
+/**
  * Vượt chặn tự lên Mức 2 (11/2026): đang Mức 1 mà trang không trả lời gói bắt tay (nhà mạng đã ghép được các mẩu và chặn)
  * thì cổng nội bộ tự thử lại theo Mức 2 (Socks5Bridge.opening); lọt thì nhớ trang (tên miền gốc) dùng Mức 2 trong 7 ngày —
  * các kết nối sau đi Mức 2 ngay, khỏi chờ. Nhà mạng thôi chặn thì sau 7 ngày trang tự về Mức 1.
@@ -321,6 +340,33 @@ object Socks5 {
     fun resolve(host: String): InetAddress = pick(resolveAll(host))
 
     /**
+     * Phân giải nhanh CDN video toàn cầu không bị chặn: hỏi DNS thiết bị / nhà mạng trước để lấy IPv4 biên gần nhất (ECS < 5 ms);
+     * nếu bị chặn (0.0.0.0 / 127.x), trùng IP trang cảnh báo, hoặc lỗi thì rơi về DNS mã hoá (khi [fallbackDoh] = true).
+     */
+    internal fun resolveDirectCdn(
+        host: String,
+        fallbackDoh: Boolean,
+        sysLookup: (String) -> List<InetAddress> = ::resolveAll,
+        dohLookup: (String) -> List<InetAddress>? = { Doh.resolveAll(it) },
+    ): List<InetAddress>? {
+        val name = host.lowercase().trimEnd('.')
+        if (!isDirectVideoCdn(name)) return null
+        val raw = runCatching {
+            if (BuildConfig.DEBUG && name in debugDnsBlock) listOf(debugDnsBlockIp) else sysLookup(name)
+        }.getOrNull()
+        if (raw != null) {
+            val sysIpv4 = raw.filterIsInstance<Inet4Address>()
+            if (sysIpv4.isNotEmpty() && !blockedAnswer(raw) && !sharedAnswer(name, sysIpv4)) {
+                return sysIpv4
+            }
+        }
+        if (fallbackDoh) {
+            dohLookup(name)?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return raw?.sortedBy { it !is Inet4Address }?.takeIf { it.isNotEmpty() }
+    }
+
+    /**
      * Nút "Kiểm tra proxy": mở HTTPS tới Cloudflare qua proxy (không qua cổng nội bộ, nên thử được trước khi lưu),
      * trả về IP ra ngoài kèm nơi đặt máy, vd "103.1.2.3 (SG)".
      */
@@ -477,6 +523,10 @@ class Socks5Bridge(private val config: () -> RouteConfig?, private val siteHosts
     private fun dnsAll(c: RouteConfig, host: String): List<InetAddress> {
         val name = host.lowercase().trimEnd('.')
         if (name == "localhost") return listOf(Socks5.resolve(host))
+        if (isDirectVideoCdn(name)) {
+            Socks5.resolveDirectCdn(name, fallbackDoh = c.dns || c.split)?.let { return it }
+            throw SocksError(4, "thiết bị không phân giải được $host", viaProxy = false)
+        }
         if (c.dns) Doh.resolveAll(name)?.takeIf { it.isNotEmpty() }?.let { return it }
         else if (!c.split) return ipv4First(Socks5.resolveAll(host))
         val all = try {

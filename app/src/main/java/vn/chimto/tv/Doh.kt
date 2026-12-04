@@ -23,9 +23,11 @@ import javax.net.ssl.SSLSocketFactory
 
 /**
  * DNS mã hoá (từ 2.11 bật sẵn): hỏi địa chỉ tên miền qua DoH (RFC 8484) rồi DoT (RFC 7858), mỗi giao thức lần lượt
- * NextDNS (hồ sơ riêng của app — mã trong keys/nextdns.txt, không có trên git) → Cloudflare → Google; lỗi hết thì bên gọi
- * dùng DNS của thiết bị — app không bao giờ hỏng vì DNS mã hoá bị chặn. Nhà mạng không đọc / sửa được truy vấn DNS (vẫn
- * thấy tên trang lúc bắt tay TLS và IP đích — Vượt chặn lo phần tên trang).
+ * NextDNS (hồ sơ riêng của app — mã trong keys/nextdns.txt, không có trên git) → Google → Cloudflare; lỗi hết thì bên gọi
+ * dùng DNS của thiết bị — app không bao giờ hỏng vì DNS mã hoá bị chặn. Google đứng trước Cloudflare vì Google hỗ trợ EDNS
+ * Client Subnet (ECS), trả đúng máy chủ CDN gần nhà mạng tại Việt Nam (vd Akamai/Fastly của tiktokcdn/ibyteimg nhanh gấp
+ * ~10 lần PoP nước ngoài không có ECS của Cloudflare). Nhà mạng không đọc / sửa được truy vấn DNS (vẫn thấy tên trang lúc
+ * bắt tay TLS và IP đích — Vượt chặn lo phần tên trang).
  *
  * Máy chủ gọi bằng IP (khỏi phải hỏi DNS để tìm máy chủ DNS), kiểm chứng chỉ theo tên máy chủ, đi thẳng (không qua cổng
  * nội bộ / proxy). Từ 2.11.1:
@@ -48,22 +50,22 @@ object Doh {
     private val NEXT_IPS = listOf("45.90.28.0", "45.90.30.0")
     private val GOOGLE_IPS = listOf("8.8.8.8", "8.8.4.4")
 
-    /** Thứ tự hỏi: DoH NextDNS → Cloudflare → Google, rồi DoT cũng vậy (không có mã NextDNS thì bỏ NextDNS). */
+    /** Thứ tự hỏi: DoH NextDNS → Google → Cloudflare, rồi DoT cũng vậy (không có mã NextDNS thì bỏ NextDNS). */
     fun chain(nextId: String): List<Server> {
         val next = nextId.trim()
         return listOfNotNull(
             next.takeIf { it.isNotEmpty() }?.let { Server("DoH NextDNS", Kind.DOH, "dns.nextdns.io", "/$it", NEXT_IPS, steer = true) },
-            Server("DoH Cloudflare", Kind.DOH, "dns.cloudflare.com", "/dns-query", listOf("104.16.248.249", "104.16.249.249")),
             Server("DoH Google", Kind.DOH, "dns.google", "/dns-query", GOOGLE_IPS),
+            Server("DoH Cloudflare", Kind.DOH, "dns.cloudflare.com", "/dns-query", listOf("104.16.248.249", "104.16.249.249")),
             next.takeIf { it.isNotEmpty() }?.let { Server("DoT NextDNS", Kind.DOT, "$it.dns.nextdns.io", "", NEXT_IPS, steer = true) },
-            Server("DoT Cloudflare", Kind.DOT, "1dot1dot1dot1.cloudflare-dns.com", "", listOf("1.1.1.1", "1.0.0.1")),
             Server("DoT Google", Kind.DOT, "dns.google", "", GOOGLE_IPS),
+            Server("DoT Cloudflare", Kind.DOT, "1dot1dot1dot1.cloudflare-dns.com", "", listOf("1.1.1.1", "1.0.0.1")),
         )
     }
 
     val servers: List<Server> by lazy { chain(BuildConfig.NEXTDNS_ID) }
 
-    /** Tên các nhà cung cấp theo thứ tự, để hiện trong Cài đặt: "NextDNS → Cloudflare → Google". */
+    /** Tên các nhà cung cấp theo thứ tự, để hiện trong Cài đặt: "NextDNS → Google → Cloudflare". */
     val providers: String get() = servers.map { it.label.substringAfter(' ') }.distinct().joinToString(" → ")
 
     private const val CONNECT_MS = 2_500

@@ -55,12 +55,13 @@ class DohTest {
 
     @Test
     fun chainOrder() {
-        // DoH NextDNS → Cloudflare → Google, rồi DoT cũng vậy; không có mã NextDNS thì bỏ NextDNS
-        assertEquals(listOf("DoH NextDNS", "DoH Cloudflare", "DoH Google", "DoT NextDNS", "DoT Cloudflare", "DoT Google"),
+        // DoH NextDNS → Google (ECS cho CDN nội địa) → Cloudflare, rồi DoT cũng vậy; không có mã NextDNS thì bỏ NextDNS
+        assertEquals(listOf("DoH NextDNS", "DoH Google", "DoH Cloudflare", "DoT NextDNS", "DoT Google", "DoT Cloudflare"),
             Doh.chain("abc123").map { it.label })
         assertEquals("/abc123", Doh.chain("abc123")[0].path)
+        assertEquals("dns.google", Doh.chain("abc123")[1].host)
         assertEquals("abc123.dns.nextdns.io", Doh.chain("abc123")[3].host)
-        assertEquals(listOf("DoH Cloudflare", "DoH Google", "DoT Cloudflare", "DoT Google"), Doh.chain("").map { it.label })
+        assertEquals(listOf("DoH Google", "DoH Cloudflare", "DoT Google", "DoT Cloudflare"), Doh.chain("").map { it.label })
     }
 
     @Test
@@ -112,8 +113,9 @@ class DohTest {
 
     @Test
     fun onlyNextDnsIsSteered() {
-        // Chỉ NextDNS lấy IP theo máy chủ gần nhất; Cloudflare / Google dùng IP cố định
+        // Chỉ NextDNS lấy IP theo máy chủ gần nhất; Google / Cloudflare dùng IP cố định
         assertEquals(listOf(true, false, false, true, false, false), Doh.chain("abc123").map { it.steer })
-        assertEquals(listOf("1.1.1.1", "1.0.0.1"), Doh.ipsFor(Doh.chain("abc123")[4]))
+        assertEquals(listOf("8.8.8.8", "8.8.4.4"), Doh.ipsFor(Doh.chain("abc123")[4]))
+        assertEquals(listOf("1.1.1.1", "1.0.0.1"), Doh.ipsFor(Doh.chain("abc123")[5]))
     }
 }

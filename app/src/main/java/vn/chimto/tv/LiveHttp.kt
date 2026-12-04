@@ -70,7 +70,7 @@ class LiveHttpDataSource(private val headers: Map<String, String>) : BaseDataSou
             }
             if (rc in 300..399 && rc != 304) {
                 val loc = x.getHeaderField("Location")
-                x.disconnect()
+                if (!Http.drainQuietly(x)) x.disconnect()
                 if (loc.isNullOrBlank()) break
                 current = URL(URL(current), loc).toString()
                 continue
@@ -86,9 +86,20 @@ class LiveHttpDataSource(private val headers: Map<String, String>) : BaseDataSou
         uri = Uri.parse(current)
         code = cc.responseCode
         if (code !in 200..299) {
-            val body = runCatching { cc.errorStream?.use { it.readBytes() } }.getOrNull() ?: ByteArray(0)
+            var drained = false
+            val body = try {
+                val es = cc.errorStream
+                if (es != null) {
+                    es.use { it.readBytes() }.also { drained = true }
+                } else {
+                    drained = Http.drainQuietly(cc)
+                    ByteArray(0)
+                }
+            } catch (_: IOException) {
+                ByteArray(0)
+            }
             val h = cc.headerFields.filterKeys { it != null }
-            cc.disconnect()
+            if (!drained) cc.disconnect()
             conn = null
             if (code == 416 && dataSpec.position > 0) {
                 // Đã tới cuối tệp
@@ -149,8 +160,28 @@ class LiveHttpDataSource(private val headers: Map<String, String>) : BaseDataSou
     override fun getResponseCode(): Int = code
 
     override fun close() {
-        runCatching { input?.close() }
-        runCatching { conn?.disconnect() }
+        val curInput = input
+        val curConn = conn
+        var mustDisconnect = curInput == null || left > 8192L || left == C.LENGTH_UNSET.toLong()
+        if (curInput != null) {
+            try {
+                if (left in 1L..8192L) {
+                    val scratch = ByteArray(1024)
+                    var rem = left
+                    while (rem > 0L) {
+                        val n = curInput.read(scratch, 0, minOf(scratch.size.toLong(), rem).toInt())
+                        if (n < 0) break
+                        rem -= n
+                    }
+                }
+                curInput.close()
+            } catch (_: IOException) {
+                mustDisconnect = true
+            }
+        }
+        if (mustDisconnect) {
+            runCatching { curConn?.disconnect() }
+        }
         input = null
         conn = null
         if (opened) {
@@ -198,24 +229,34 @@ object LiveSniff {
                 return Result("error", error = e.message ?: e.javaClass.simpleName)
             }
         }
+        var reusable = false
         try {
             val code = c.responseCode
-            if (code >= 400) return Result("http", status = code)
+            if (code >= 400) {
+                reusable = Http.drainQuietly(c)
+                return Result("http", status = code)
+            }
             val type = c.contentType?.lowercase().orEmpty()
             val buf = ByteArray(4096)
             var n = 0
+            var eof = false
             c.inputStream.use { s ->
                 while (n < buf.size) {
                     val r = s.read(buf, n, buf.size - n)
-                    if (r < 0) break
+                    if (r < 0) {
+                        eof = true
+                        break
+                    }
                     n += r
                 }
+                if (!eof && s.read() < 0) eof = true
             }
+            reusable = eof
             return classify(buf.copyOf(n), type, url, headers, depth)
         } catch (e: IOException) {
             return Result("error", error = e.message ?: e.javaClass.simpleName)
         } finally {
-            c.disconnect()
+            if (!reusable) c.disconnect()
         }
     }
 

@@ -269,7 +269,7 @@ object Dexter {
         val subsList = "$o/api/subs/list/$key"
         val subsFuture = AppPools.net.submit(Callable { runCatching { subtitles(get(subsList), "$o/api/subs/file/$key/") }.getOrNull() })
         val body = get(api)
-        val subs = runCatching { subsFuture.get(8, TimeUnit.SECONDS) }.getOrNull()
+        val subs = runCatching { subsFuture.get(350, TimeUnit.MILLISECONDS) }.getOrNull()
         val (list, pending) = subs ?: (emptyList<SubTrack>() to true)
         return parseSource(body, epUrl, list, if (pending) subsList else null)
     }
