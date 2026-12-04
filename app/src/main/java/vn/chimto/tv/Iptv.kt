@@ -874,6 +874,18 @@ object Iptv {
         guideList = null
     }
 
+    /** Đóng các kết nối SQLite đang giữ trong RAM khi app đã lui về nền và không bận tải / dựng lịch. */
+    @Synchronized
+    fun closeIdleStores() {
+        if (busy) return
+        store?.close()
+        store = null
+        storeList = null
+        guide?.close()
+        guide = null
+        guideList = null
+    }
+
     private fun cleanupLater() = inBackground({ cleanup() }) {}
 
     /** Xoá tệp SQLite không còn dùng (danh sách đã xoá / bản cũ trước lần tải lại). */

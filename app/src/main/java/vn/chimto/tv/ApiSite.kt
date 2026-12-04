@@ -62,6 +62,10 @@ object ApiSite {
         synchronized(detailJsonCache) { detailJsonCache.clear() }
     }
 
+    internal fun clearMemoryCache() {
+        clearDetailCache()
+    }
+
     /** Menu cố định (API không có danh sách mục): hoạt hình Trung Quốc lên đầu như các trang khác của app. */
     private val MENU = listOf(
         "Hoạt hình Trung Quốc" to "category/hoat-hinh?country=trung-quoc",
@@ -105,7 +109,7 @@ object ApiSite {
         "Hoạt hình Trung Quốc thuyết minh" to "category/hoat-hinh?country=trung-quoc&sort_lang=thuyet-minh",
     ) + MENU.drop(1) + listOf("Phim chiếu rạp" to "category/phim-chieu-rap")
 
-    fun isKnown(url: String) = Site.hostOf(url) in known
+    fun isKnown(url: String) = Site.hostOf(url)?.let { it in known } == true
 
     fun isKk(url: String) = Site.hostOf(url) == KK_HOST
 

@@ -684,6 +684,10 @@ object HomeFeed {
         AppPools.bg.execute(task)
     }
 
+    internal fun clearPreloaded() {
+        preloadedLast = null
+    }
+
     /** Lưu lần dựng vừa xong của người xem pid (một tệp nhỏ: các hàng, phim có tập mới, menu). */
     fun saveLast(pid: String, s: Snapshot) {
         if (s.fromCache || s.empty) return
@@ -1027,6 +1031,12 @@ object FilmTags {
     /** Parsed in-memory cache; mutates directly without full JSONObject(store().toString()) round-trips. */
     private var mem: HashMap<String, Entry>? = null
     private var memOf: String? = null
+
+    @Synchronized
+    internal fun clearMemoryCache() {
+        mem = null
+        memOf = null
+    }
 
     @Synchronized
     private fun store(): HashMap<String, Entry> {

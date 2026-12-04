@@ -63,6 +63,11 @@ object WebFetch {
 
     fun forgetAll() = hosts.clear()
 
+    /** Giải phóng engine Gecko (nếu đang chạy ở bản full và đang rỗi) khi app lui về nền. */
+    fun trimBackground() {
+        GeckoEngine.shutdownIfIdle()
+    }
+
     /**
      * Trả lời này là lớp chặn của Cloudflare (không phải lỗi thật của trang): đầu thư `cf-mitigated: challenge`, hoặc 403 / 503 mà
      * nội dung là trang «Just a moment…» / mã của trang chặn (`_cf_chl_opt`). Cùng luật với lõi Rust (web_fetch.rs).

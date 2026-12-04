@@ -1,6 +1,8 @@
 package vn.chimto.tv
 
+import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
@@ -43,6 +45,8 @@ object ImageLoader {
 
     @Volatile private var dir: File? = null
     private val dirReady = AtomicBoolean(false)
+    @Volatile private var callbacksRegistered = false
+    private val callbacksLock = Any()
 
     // "-300x450.webp" hoặc "-300x450.jpg?w=300" (ảnh qua CDN có tham số)
     private val thumbSuffix = Regex("""-\d+x\d+\.\w+(\?.*)?$""")
@@ -61,8 +65,36 @@ object ImageLoader {
         dir = File(context.cacheDir, "img")
         dirReady.set(false)
         hiRes = context.resources.displayMetrics.density >= 3f
+        val app = context.applicationContext ?: context
+        if (!callbacksRegistered) {
+            synchronized(callbacksLock) {
+                if (!callbacksRegistered) {
+                    callbacksRegistered = true
+                    app.registerComponentCallbacks(object : ComponentCallbacks2 {
+                        override fun onTrimMemory(level: Int) = trimMemory(level)
+                        override fun onConfigurationChanged(newConfig: Configuration) = Unit
+                        override fun onLowMemory() = mem.evictAll()
+                    })
+                }
+            }
+        }
         // Delay disk trim so cold-start poster loading has 100% I/O and CPU bandwidth.
         AppPools.maint.schedule({ trimDisk() }, 8, TimeUnit.SECONDS)
+    }
+
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level in ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW..ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
+            mem.evictAll()
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            mem.trimToSize(mem.maxSize() / 4)
+        }
+    }
+
+    fun clearMemory() {
+        mem.evictAll()
     }
 
     private fun ensureDir(): File? {

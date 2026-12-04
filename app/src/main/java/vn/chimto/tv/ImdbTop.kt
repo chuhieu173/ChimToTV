@@ -174,6 +174,12 @@ object ImdbTop {
 
     private fun file(): File? = cacheDir?.let { File(it, "imdb_top.json") }
 
+    internal fun clearMemoryCache() {
+        synchronized(lock) {
+            memory.clear()
+        }
+    }
+
     /** Xoá kết quả đã lưu (Cài đặt → xoá bộ nhớ đệm / test). */
     fun clear() {
         synchronized(lock) {

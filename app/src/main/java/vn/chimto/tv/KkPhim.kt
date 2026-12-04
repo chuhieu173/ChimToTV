@@ -32,6 +32,10 @@ object KkPhim {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>) = size > 40
     }
 
+    internal fun clearMemoryCache() {
+        synchronized(cache) { cache.clear() }
+    }
+
     /** Phim của trang → slug trên KKPhim đã tìm thấy (khỏi tìm lại theo tên). */
     private val slugs = HashMap<String, String>()
 

@@ -6,6 +6,8 @@ internal object GeckoEngine {
 
     fun invalidate(host: String) {}
 
+    fun shutdownIfIdle() {}
+
     fun pass(host: String): Unit = throw WebFetch.ChallengeError(host)
 
     fun request(url: String, method: String, body: String?, headers: Map<String, String>): WebFetch.Raw =

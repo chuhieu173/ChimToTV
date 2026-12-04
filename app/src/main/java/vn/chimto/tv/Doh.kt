@@ -315,6 +315,16 @@ object Doh {
         }
     }
 
+    fun closeIdle() {
+        for (key in idle.keys.toList()) {
+            val q = idle.remove(key) ?: continue
+            while (true) {
+                val c = q.pollFirst() ?: break
+                c.close()
+            }
+        }
+    }
+
     fun clearCache() {
         cache.clear()
         downUntil.clear()

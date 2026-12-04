@@ -21,7 +21,7 @@ import android.widget.TextView
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 import javax.net.ssl.SSLException
 import kotlin.math.roundToInt
 
@@ -34,8 +34,8 @@ fun Context.colorOf(id: Int): Int =
     if (Build.VERSION.SDK_INT >= 23) getColor(id) else @Suppress("DEPRECATION") resources.getColor(id)
 
 val mainHandler = Handler(Looper.getMainLooper())
-private val io = Executors.newFixedThreadPool(6)
-private val playIo = Executors.newFixedThreadPool(2)
+private val io: ExecutorService = AppPools.fifoPool(6, "chimto-io")
+private val playIo: ExecutorService = AppPools.fifoPool(2, "chimto-play")
 
 /** Chạy work ở luồng nền rồi trả kết quả về luồng chính (bỏ qua nếu màn hình đã đóng). */
 /** Như background nhưng luôn gọi done (việc nền không gắn với một màn hình, vd kiểm phim theo dõi). */

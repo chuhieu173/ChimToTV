@@ -39,6 +39,11 @@ object NguonC {
         synchronized(detailJsonCache) { detailJsonCache.clear() }
     }
 
+    internal fun clearMemoryCache() {
+        clearDetailCache()
+        synchronized(cache) { cache.clear() }
+    }
+
     private val MENU = listOf(
         "Hoạt hình" to "films/danh-sach/hoat-hinh",
         "Phim bộ" to "films/danh-sach/phim-bo",

@@ -116,16 +116,32 @@ object IptvReminders {
 
     // ---- Nhắc trong app ----
 
-    /** Theo dõi màn đang hiện; mỗi 15 giây xem có nhắc nào tới giờ. */
+    private val loop = object : Runnable {
+        override fun run() {
+            if (resumed == null) return
+            check()
+            if (resumed != null) mainHandler.postDelayed(this, 15_000)
+        }
+    }
+
+    /** Theo dõi màn đang hiện; chỉ khi có màn đang mở mới hẹn kiểm mỗi 15 giây (ở nền đã có AlarmManager). */
     fun attach(app: Application) {
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityResumed(a: Activity) {
+                val wasIdle = resumed == null
                 resumed = a
                 check()
+                if (wasIdle) {
+                    mainHandler.removeCallbacks(loop)
+                    mainHandler.postDelayed(loop, 15_000)
+                }
             }
 
             override fun onActivityPaused(a: Activity) {
-                if (resumed === a) resumed = null
+                if (resumed === a) {
+                    resumed = null
+                    mainHandler.removeCallbacks(loop)
+                }
             }
 
             override fun onActivityCreated(a: Activity, b: Bundle?) = Unit
@@ -134,13 +150,6 @@ object IptvReminders {
             override fun onActivitySaveInstanceState(a: Activity, b: Bundle) = Unit
             override fun onActivityDestroyed(a: Activity) = Unit
         })
-        val loop = object : Runnable {
-            override fun run() {
-                check()
-                mainHandler.postDelayed(this, 15_000)
-            }
-        }
-        mainHandler.postDelayed(loop, 15_000)
     }
 
     private fun check() {

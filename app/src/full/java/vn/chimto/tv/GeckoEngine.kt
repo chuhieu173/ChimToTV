@@ -1,6 +1,7 @@
 package vn.chimto.tv
 
 import android.os.Build
+import android.os.Looper
 import android.util.Log
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoRuntime
@@ -13,8 +14,9 @@ import org.mozilla.geckoview.WebResponse
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 
-/** Engine Gecko (chỉ có ở bản full): tạo lần đầu cần, giữ tới khi tắt app. */
+/** Engine Gecko (chỉ có ở bản full): tạo lần đầu cần, có thể tắt khi app ở nền rỗi để trả RAM. */
 internal object GeckoEngine {
     /** GeckoView 141 chạy từ Android 5 (như app); để sẵn chỗ chặn nếu bản Gecko sau đòi cao hơn. */
     val supported: Boolean get() = Build.VERSION.SDK_INT >= 21
@@ -27,6 +29,7 @@ internal object GeckoEngine {
     private val passed = HashSet<String>()
     private val blockedUntil = HashMap<String, Long>()
     private val opening = HashMap<String, MutableList<(Throwable?) -> Unit>>()
+    private val inFlight = AtomicInteger(0)
 
     private fun runtime(): GeckoRuntime {
         runtime?.let { return it }
@@ -77,20 +80,48 @@ internal object GeckoEngine {
         WebFetch.main.post { passed.remove(host) }
     }
 
+    /** Tắt engine Gecko và đóng cổng SOCKS riêng khi không còn yêu cầu nào đang chạy, giải phóng ~40–70 MB RAM nền. */
+    fun shutdownIfIdle() {
+        val run = Runnable {
+            if (opening.isEmpty() && inFlight.get() == 0) {
+                runCatching { runtime?.shutdown() }
+                runtime = null
+                executor = null
+                runCatching { bridge?.close() }
+                bridge = null
+                passed.clear()
+            }
+        }
+        val main = Looper.getMainLooper()
+        if (main == null || Looper.myLooper() == main) {
+            run.run()
+        } else {
+            WebFetch.main.post(run)
+        }
+    }
+
     /** Chờ tới khi trình duyệt Gecko đã qua lớp chặn của trang (lần đầu mở trang chủ; các lần sau trả ngay). */
-    fun pass(host: String) = WebFetch.onMain<Unit>(WebFetch.PASS_MS + 10_000) { done ->
-        val until = blockedUntil[host] ?: 0
-        when {
-            System.currentTimeMillis() < until -> done(Result.failure(WebFetch.BlockedError(host)))
-            host in passed -> done(Result.success(Unit))
-            else -> {
-                val waiting = opening[host]
-                val cb: (Throwable?) -> Unit = { e -> done(if (e == null) Result.success(Unit) else Result.failure(e)) }
-                if (waiting != null) waiting += cb else {
-                    opening[host] = mutableListOf(cb)
-                    open(host)
+    fun pass(host: String) {
+        inFlight.incrementAndGet()
+        try {
+            WebFetch.onMain<Unit>(WebFetch.PASS_MS + 10_000) { done ->
+                val until = blockedUntil[host] ?: 0
+                when {
+                    System.currentTimeMillis() < until -> done(Result.failure(WebFetch.BlockedError(host)))
+                    host in passed && runtime != null -> done(Result.success(Unit))
+                    else -> {
+                        passed.remove(host)
+                        val waiting = opening[host]
+                        val cb: (Throwable?) -> Unit = { e -> done(if (e == null) Result.success(Unit) else Result.failure(e)) }
+                        if (waiting != null) waiting += cb else {
+                            opening[host] = mutableListOf(cb)
+                            open(host)
+                        }
+                    }
                 }
             }
+        } finally {
+            inFlight.decrementAndGet()
         }
     }
 
@@ -161,28 +192,37 @@ internal object GeckoEngine {
 
     /** Một yêu cầu qua mạng của Gecko (chung cookie với session đã qua lớp chặn). */
     fun request(url: String, method: String, body: String?, headers: Map<String, String>): WebFetch.Raw {
-        val result = WebFetch.onMain<GeckoResult<WebResponse>>(10_000) { done ->
-            val b = WebRequest.Builder(url).method(method)
-            for ((k, v) in headers) {
-                when {
-                    k.equals("Referer", true) -> b.referrer(v)
-                    k.equals("User-Agent", true) || k.equals("Cookie", true) || k.equals("Accept-Encoding", true) -> {}
-                    else -> b.addHeader(k, v)
+        inFlight.incrementAndGet()
+        try {
+            val result = WebFetch.onMain<GeckoResult<WebResponse>>(10_000) { done ->
+                val exec = executor ?: run {
+                    runtime()
+                    executor!!
                 }
+                val b = WebRequest.Builder(url).method(method)
+                for ((k, v) in headers) {
+                    when {
+                        k.equals("Referer", true) -> b.referrer(v)
+                        k.equals("User-Agent", true) || k.equals("Cookie", true) || k.equals("Accept-Encoding", true) -> {}
+                        else -> b.addHeader(k, v)
+                    }
+                }
+                if (body != null) {
+                    val bytes = body.toByteArray(Charsets.UTF_8)
+                    b.body(ByteBuffer.allocateDirect(bytes.size).put(bytes).also { it.flip() })
+                }
+                done(Result.success(exec.fetch(b.build(), GeckoWebExecutor.FETCH_FLAGS_NONE)))
             }
-            if (body != null) {
-                val bytes = body.toByteArray(Charsets.UTF_8)
-                b.body(ByteBuffer.allocateDirect(bytes.size).put(bytes).also { it.flip() })
+            val resp = try {
+                result.poll(WebFetch.CALL_MS)!!
+            } catch (e: Throwable) {
+                throw IOException("Gecko đọc $url lỗi: ${e.message ?: e.javaClass.simpleName}")
             }
-            done(Result.success(executor!!.fetch(b.build(), GeckoWebExecutor.FETCH_FLAGS_NONE)))
+            val data = resp.body?.use { it.readBytes() } ?: ByteArray(0)
+            fun header(name: String) = resp.headers.entries.firstOrNull { it.key.equals(name, true) }?.value
+            return WebFetch.Raw(resp.statusCode, resp.uri, header("Content-Type"), header("cf-mitigated"), data)
+        } finally {
+            inFlight.decrementAndGet()
         }
-        val resp = try {
-            result.poll(WebFetch.CALL_MS)!!
-        } catch (e: Throwable) {
-            throw IOException("Gecko đọc $url lỗi: ${e.message ?: e.javaClass.simpleName}")
-        }
-        val data = resp.body?.use { it.readBytes() } ?: ByteArray(0)
-        fun header(name: String) = resp.headers.entries.firstOrNull { it.key.equals(name, true) }?.value
-        return WebFetch.Raw(resp.statusCode, resp.uri, header("Content-Type"), header("cf-mitigated"), data)
     }
 }
