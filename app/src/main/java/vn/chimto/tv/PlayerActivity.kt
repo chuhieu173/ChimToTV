@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -94,10 +95,7 @@ class PlayerActivity : BaseActivity() {
     // Có thanh điều khiển cảm ứng riêng (có nút Thoát), khỏi nút "‹ Quay lại" chung
     override val touchBackLabel: String? = null
 
-    private data class PlayerAssets(val agent: String, val focus: String, val wrapper: String, val hls: String)
-
     companion object {
-        private var cachedAssets: PlayerAssets? = null
         fun intent(context: Context, film: FilmDetail, ep: Episode): Intent =
             Intent(context, PlayerActivity::class.java).putExtra("film", film.url).putExtra("ep", ep.url)
 
@@ -333,8 +331,8 @@ class PlayerActivity : BaseActivity() {
 
     private fun ensureWebView(): WebView {
         webView?.let { return it }
-        AppProxy.ensureWebViewProxy()
-        val w = WebView(this)
+        val w = PlayerWarmup.acquireWebView(this)
+        (w.parent as? ViewGroup)?.removeView(w)
         webHost.addView(w, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         webView = w
         setupWebView(w)
@@ -516,9 +514,7 @@ class PlayerActivity : BaseActivity() {
         btnSubLate = findViewById(R.id.btnSubLate)
         btnQuality = findViewById(R.id.btnQuality)
 
-        fun readAsset(name: String) = assets.open(name).bufferedReader().use { it.readText() }
-        val scripts = cachedAssets ?: PlayerAssets(readAsset("player-agent.js"), readAsset("page-focus.js"),
-            readAsset("player.html"), readAsset("hls.html")).also { cachedAssets = it }
+        val scripts = PlayerWarmup.assets(this)
         agentJs = scripts.agent
         focusJs = scripts.focus
         wrapperHtml = scripts.wrapper
@@ -703,25 +699,37 @@ class PlayerActivity : BaseActivity() {
         // Trang bật chống bot của Cloudflare (đã nhớ): khung đọc qua WebView ẩn (WebFetch) — cookie trình duyệt tự gửi
         if (WebFetch.needs(url)) return webFrame(url, headers)
         val cookies = CookieManager.getInstance()
+        PlayPrefetch.takeEmbedHtml(url)?.let { hit ->
+            val targetUrl = hit.finalUrl.ifEmpty { url }
+            hit.setCookies.forEach { cookies.setCookie(targetUrl, it) }
+            val body = PlayPrefetch.injectPreconnects(injectAgent(hit.html, targetUrl), targetUrl).toByteArray(Charsets.UTF_8)
+            trace("khung trình phát tải sẵn")
+            return WebResourceResponse(hit.mime, "utf-8", hit.status, hit.reason, hit.headers, ByteArrayInputStream(body))
+        }
         cookies.getCookie(url)?.let { headers["Cookie"] = it }
 
         val c = Http.open(url, headers)
         var ok = false
         try {
+            val finalUrl = c.url?.toString()?.takeIf { it.isNotBlank() } ?: url
             for ((k, values) in c.headerFields) {
-                if (k != null && k.equals("Set-Cookie", true)) values.forEach { cookies.setCookie(url, it) }
+                if (k != null && k.equals("Set-Cookie", true)) values.forEach { cookies.setCookie(finalUrl, it) }
             }
             val code = c.responseCode
             if ((code == 403 || code == 503) && c.getHeaderField("cf-mitigated")?.trim().equals("challenge", ignoreCase = true)) {
-                WebFetch.remember(WebFetch.hostOf(url))
+                WebFetch.remember(WebFetch.hostOf(finalUrl).ifEmpty { WebFetch.hostOf(url) })
                 return webFrame(url, headers)
             }
             val type = c.contentType ?: "text/html"
             val mime = type.substringBefore(';').trim().ifEmpty { "text/html" }
             val charset = Http.charsetOf(type)
             val bytes = (if (code >= 400) c.errorStream else c.inputStream)?.use { it.readBytes() } ?: ByteArray(0)
-            val isHtml = mime.contains("html")
-            val body = if (isHtml) injectAgent(bytes.toString(charset), url).toByteArray(Charsets.UTF_8) else bytes
+            val isHtml = mime.contains("html", ignoreCase = true)
+            val body = if (isHtml) {
+                PlayPrefetch.injectPreconnects(injectAgent(bytes.toString(charset), finalUrl), finalUrl).toByteArray(Charsets.UTF_8)
+            } else {
+                bytes
+            }
 
             val outHeaders = HashMap<String, String>()
             for ((k, v) in c.headerFields) {
@@ -871,8 +879,21 @@ class PlayerActivity : BaseActivity() {
                 val stats = AppProxy.statsHost(host)
                 val usual = servers.firstOrNull { it.type == Prefs.serverType(host) } ?: servers.firstOrNull()
                 val pick = PlayStats.choose(stats, servers, usual)
+                val cachedPickVideo = if (pick != null && pick.type != PAGE_SERVER) {
+                    PlayPrefetch.takeVideo(src.epUrl, pick.type)
+                } else {
+                    null
+                }
+                PlayPrefetch.prefetchForSource(src, excludeType = pick?.type)
                 val firstVideo = if (pick != null && pick.type != PAGE_SERVER) {
-                    runCatching { PlayPrefetch.takeVideo(src.epUrl, pick.type) ?: Site.video(src, pick) }
+                    if (cachedPickVideo != null) {
+                        warmEmbedIfNeeded(cachedPickVideo, src.epUrl)
+                        Result.success(cachedPickVideo)
+                    } else {
+                        runCatching {
+                            Site.video(src, pick).also { v -> warmEmbedIfNeeded(v, src.epUrl) }
+                        }
+                    }
                 } else {
                     null
                 }
@@ -931,6 +952,13 @@ class PlayerActivity : BaseActivity() {
         for (i in 0 until serverRow.childCount) {
             serverRow.getChildAt(i).isActivated = serverRow.getChildAt(i).tag == activeType
         }
+        PlayPrefetch.prefetchForSource(updated, excludeType = activeType)
+    }
+
+    private fun warmEmbedIfNeeded(v: Video, epUrl: String) {
+        if (!v.file && !v.hls && !v.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+            PlayPrefetch.prefetchEmbedHtml(v.url, epUrl)
+        }
     }
 
     /** Mở thẳng trang tập: trang tự nạp trình phát, injectPageScripts() phóng nó ra toàn màn hình. */
@@ -963,7 +991,11 @@ class PlayerActivity : BaseActivity() {
         val t = ++token
         stopVideo()
         showLoading("Đang tải ${s?.label ?: "trình phát"}…")
-        playBackground({ PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s) }) { r ->
+        playBackground({
+            (PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s)).also { v ->
+                warmEmbedIfNeeded(v, src.epUrl)
+            }
+        }) { r ->
             trace("link trình phát")
             if (t != token) return@playBackground
             r.onSuccess { v ->
@@ -1872,6 +1904,7 @@ class PlayerActivity : BaseActivity() {
         mainHandler.postDelayed(flushSeek, 500)
     }
 
+    @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (customView != null) {
@@ -2541,8 +2574,12 @@ class PlayerActivity : BaseActivity() {
         mini = false
         inPip = false
         token++
-        webView?.stopLoading()
-        webView?.destroy()
+        webView?.let { w ->
+            (w.parent as? ViewGroup)?.removeView(w)
+            (w.context as? MutableContextWrapper)?.baseContext = applicationContext
+            w.stopLoading()
+            w.destroy()
+        }
         webView = null
         super.onDestroy()
         pipListeners.toList().forEach { it() }

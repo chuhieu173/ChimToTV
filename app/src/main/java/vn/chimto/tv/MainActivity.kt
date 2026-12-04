@@ -2080,6 +2080,7 @@ class MainActivity : BaseActivity() {
         startActivity(if (item != null) PlayerActivity.resume(this, item) else DetailActivity.intent(this, row.film, row.links))
     }
 
+    @Suppress("DEPRECATION")
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (picker.shown) {

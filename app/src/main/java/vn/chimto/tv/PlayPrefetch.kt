@@ -177,11 +177,12 @@ object PlayPrefetch {
     }
 
     /** Tải sẵn song song `Site.video` cho các server ứng viên rồi đi tiếp 1 bước (HLS hoặc HTML iframe nhúng). */
-    fun prefetchForSource(src: EpisodeSource) {
+    fun prefetchForSource(src: EpisodeSource, excludeType: String? = null) {
         val targets = candidateServers(src)
         if (targets.isEmpty()) return
         val now = System.currentTimeMillis()
         for (server in targets) {
+            if (excludeType != null && server.type == excludeType) continue
             val key = videoKey(src.epUrl, server.type)
             val cached = videos[key]
             if (cached != null && now - cached.at <= TTL_MS) {

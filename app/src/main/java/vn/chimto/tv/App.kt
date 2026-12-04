@@ -18,6 +18,7 @@ class App : Application() {
         Privacy.init(this)
         WebFetch.init(this) // trang bật chống bot của Cloudflare → engine Gecko
         AppProxy.apply()
+        PlayPrefetch.onHlsVideoPrefetched = { v, epUrl -> FilmHlsCache.prefetchMasterAndVariant(v.url, epUrl) }
         ImageLoader.init(this)
         ImdbTop.cacheDir = cacheDir
         Feed.init(this)

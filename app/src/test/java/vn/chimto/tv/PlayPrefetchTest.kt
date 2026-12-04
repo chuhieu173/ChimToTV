@@ -247,4 +247,115 @@ class PlayPrefetchTest {
             PlayPrefetch.clear()
         }
     }
+
+    @Test
+    fun prefetchForSourceWithExcludeTypeWarmsVip4kEmbedAndHlsCache() {
+        PlayPrefetch.clear()
+        FilmHlsCache.clear()
+        WebFetch.forgetAll()
+
+        val embedHtml = "<html><head></head><body>4k-embed</body></html>"
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080
+            /hls/1080p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160
+            /hls/2160p.m3u8
+        """.trimIndent()
+        val variantM3u8 = """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:6
+            #EXTINF:6.0,
+            seg0.ts
+            #EXT-X-ENDLIST
+        """.trimIndent()
+
+        val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val base = "http://127.0.0.1:${server.localPort}"
+        val vip4kUrl = "$base/embed/vip4k"
+        val serverThread = Thread {
+            repeat(4) {
+                val accepted = runCatching { server.accept() }.getOrNull() ?: return@repeat
+                accepted.use { sock ->
+                    val reader = sock.getInputStream().bufferedReader(Charsets.ISO_8859_1)
+                    val reqLine = reader.readLine() ?: return@use
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isEmpty()) break
+                    }
+                    val target = reqLine.split(' ').getOrNull(1).orEmpty()
+                    val (ctype, body) = when {
+                        target.startsWith("/player.php") && target.contains("type=vip4k") ->
+                            "text/html; charset=utf-8" to """<iframe src="$vip4kUrl"></iframe>"""
+                        target == "/embed/vip4k" -> "text/html; charset=utf-8" to embedHtml
+                        target == "/hls/master.m3u8" -> "application/vnd.apple.mpegurl" to masterM3u8
+                        target == "/hls/2160p.m3u8" -> "application/vnd.apple.mpegurl" to variantM3u8
+                        else -> "text/plain" to "not found"
+                    }
+                    val bytes = body.toByteArray(Charsets.UTF_8)
+                    val head = "HTTP/1.1 200 OK\r\nContent-Type: $ctype\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                    val out = sock.getOutputStream()
+                    out.write(head.toByteArray(Charsets.ISO_8859_1))
+                    out.write(bytes)
+                    out.flush()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val prevHook = PlayPrefetch.onHlsVideoPrefetched
+        try {
+            val epUrl = "https://yanhh3d.ee/tu-tien/tien-nghich/tap-169.html"
+            val kkMasterUrl = "$base/hls/master.m3u8"
+            val kkVariantUrl = "$base/hls/2160p.m3u8"
+
+            val hlsLatch = CountDownLatch(1)
+            PlayPrefetch.onHlsVideoPrefetched = { v, ref ->
+                FilmHlsCache.prefetchMasterAndVariant(v.url, ref, wantHeight = 2160)
+                hlsLatch.countDown()
+            }
+
+            val src = EpisodeSource(
+                epUrl,
+                listOf(
+                    Server("VIETSUB 1080 V1", "tiktik"),
+                    Server("VIETSUB 4K V1", "vip4k"),
+                    Server("KKPhim Vietsub", "kk-vs"),
+                ),
+                "1010",
+                "tap-169",
+                "1",
+                "$base/player.php",
+                null,
+                false,
+                mapOf(
+                    "kk-vs" to Video(kkMasterUrl),
+                ),
+            )
+
+            PlayPrefetch.prefetchForSource(src, excludeType = "tiktik")
+
+            // Excluded active server is not redundantly re-fetched
+            assertNull(PlayPrefetch.takeVideo(epUrl, "tiktik", waitInFlightMs = 50))
+
+            // Switching to vip4k hits warm takeVideo + warm takeEmbedHtml
+            val got4kVideo = PlayPrefetch.takeVideo(epUrl, "vip4k", waitInFlightMs = 5_000)
+            assertEquals(Video(vip4kUrl), got4kVideo)
+            val got4kEmbed = PlayPrefetch.takeEmbedHtml(vip4kUrl, waitInFlightMs = 5_000)
+            assertNotNull(got4kEmbed)
+            assertEquals(embedHtml, got4kEmbed!!.html)
+
+            // Backup HLS server hits warm takeVideo + FilmHlsCache master & 2160p variant
+            val gotKkVideo = PlayPrefetch.takeVideo(epUrl, "kk-vs", waitInFlightMs = 5_000)
+            assertEquals(Video(kkMasterUrl), gotKkVideo)
+            assertTrue(hlsLatch.await(5, TimeUnit.SECONDS))
+            assertNotNull(FilmHlsCache.get(kkMasterUrl))
+            assertNotNull(FilmHlsCache.get(kkVariantUrl))
+        } finally {
+            PlayPrefetch.onHlsVideoPrefetched = prevHook
+            runCatching { server.close() }
+            serverThread.join(1_000)
+            PlayPrefetch.clear()
+            FilmHlsCache.clear()
+        }
+    }
 }

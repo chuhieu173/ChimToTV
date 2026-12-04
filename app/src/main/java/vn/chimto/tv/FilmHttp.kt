@@ -207,10 +207,11 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
         conn = cc
         uri = Uri.parse(current)
         code = cc.responseCode
-        responseHeaders = cc.headerFields.filterKeys { it != null }
+        @Suppress("SENSELESS_COMPARISON")
+        val nonNullHeaders = cc.headerFields.filterKeys { it != null }
+        responseHeaders = nonNullHeaders
         if (code !in 200..299) {
             val body = ByteArray(0)
-            val h = cc.headerFields.filterKeys { it != null }
             if (!Http.drainQuietly(cc)) cc.disconnect()
             conn = null
             if (code == 416 && dataSpec.position > 0) {
@@ -220,7 +221,7 @@ class FilmDataSource(private val headers: Map<String, String>) : BaseDataSource(
                 left = 0
                 return 0
             }
-            throw HttpDataSource.InvalidResponseCodeException(code, cc.responseMessage, null, h, dataSpec, body)
+            throw HttpDataSource.InvalidResponseCodeException(code, cc.responseMessage, null, nonNullHeaders, dataSpec, body)
         }
         // Máy chủ bỏ qua Range (trả 200 cả tệp): tự bỏ phần đầu
         var skip = if (code == 200 && dataSpec.position > 0) dataSpec.position else 0L

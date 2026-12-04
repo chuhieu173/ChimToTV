@@ -154,6 +154,7 @@ class LiveHttpDataSource(private val headers: Map<String, String>) : BaseDataSou
 
     override fun getUri(): Uri? = uri
 
+    @Suppress("SENSELESS_COMPARISON")
     override fun getResponseHeaders(): Map<String, List<String>> =
         conn?.headerFields?.filterKeys { it != null } ?: emptyMap()
 
