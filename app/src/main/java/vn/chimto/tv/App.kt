@@ -27,6 +27,7 @@ class App : Application() {
         prewarmDns()
         AutoClear.init(this)
         AppUse.init(this)
+        AppMemoryReaper.onTrimExternalCaches = { fullEvict -> AppMemoryReaper.trimDefaultExternalCaches(fullEvict) }
         AppMemoryReaper.init(this)
         IptvReminders.attach(this) // nhắc giờ phát / bóng lăn
         // Keep IPTV & SyncNet crash-safe while moving non-critical cold-start work off the main thread when idle.

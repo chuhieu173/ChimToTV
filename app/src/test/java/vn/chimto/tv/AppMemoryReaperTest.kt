@@ -301,4 +301,37 @@ class AppMemoryReaperTest {
         assertEquals(listOf(true, true), trimCalls)
         assertNull(FilmHlsCache.get("https://example.com/master2.m3u8"))
     }
+
+    @Test
+    fun defaultExternalCacheHookRunsStage1AndFullEvictCleanly() {
+        val prevFetcher = ApiSite.fetcher
+        try {
+            var networkHits = 0
+            ApiSite.fetcher = {
+                networkHits++
+                """{"status":true,"movie":{"name":"Test","slug":"test","origin_name":"Test","poster_url":"https://img/p.jpg","content":"Desc"},"episodes":[{"server_name":"VIP","server_data":[{"name":"1","slug":"tap-1","link_embed":"https://embed/1","link_m3u8":"https://hls/1.m3u8"}]}]}"""
+            }
+            val filmUrl = "https://phimapi.com/phim/test"
+            val epUrl = "$filmUrl/tap-1?sv=0"
+            ApiSite.detail(filmUrl)
+            ApiSite.source(epUrl)
+            assertEquals(1, networkHits) // source() served from detailJsonCache
+
+            var bgIoRuns = 0
+            // Stage 1 (fullEvict = false): keeps detailJsonCache warm for quick return, runs Doh.closeIdle() on ioExecutor
+            AppMemoryReaper.trimDefaultExternalCaches(fullEvict = false, ioExecutor = { r -> bgIoRuns++; r.run() })
+            assertEquals(1, bgIoRuns)
+            ApiSite.source(epUrl)
+            assertEquals(1, networkHits)
+
+            // Stage 2 / Explicit Exit / TRIM_MEMORY_BACKGROUND (fullEvict = true): evicts detailJsonCache + runs DB/socket close
+            AppMemoryReaper.trimDefaultExternalCaches(fullEvict = true, ioExecutor = { r -> bgIoRuns++; r.run() })
+            assertEquals(2, bgIoRuns)
+            ApiSite.source(epUrl)
+            assertEquals(2, networkHits)
+        } finally {
+            ApiSite.fetcher = prevFetcher
+            ApiSite.clearMemoryCache()
+        }
+    }
 }

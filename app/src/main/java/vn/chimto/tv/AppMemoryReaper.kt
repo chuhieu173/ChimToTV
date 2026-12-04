@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.SystemClock
+import java.util.concurrent.Executor
 
 /**
  * Tự động thu hồi tài nguyên ngầm hai chặng trên Android TV / Google TV để TV không bị lag khi rời ứng dụng:
@@ -55,6 +56,9 @@ object AppMemoryReaper : Application.ActivityLifecycleCallbacks {
         if (initialized) return
         initialized = true
         app = application
+        if (onTrimExternalCaches == null) {
+            onTrimExternalCaches = { fullEvict -> trimDefaultExternalCaches(fullEvict) }
+        }
         val am = application.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val isLowRam = am?.isLowRamDevice == true
         machine = ReaperStateMachine(
@@ -153,6 +157,42 @@ object AppMemoryReaper : Application.ActivityLifecycleCallbacks {
         Site.clearDetailCache()
         PlayerWarmup.trimBackground(context)
         onTrimExternalCaches?.invoke(true)
+    }
+
+    /**
+     * Thu dọn bộ nhớ đệm ngoài theo hai mức:
+     * - `fullEvict = false` (Chặng 1): cắt giảm bộ nhớ ảnh `ImageLoader` về 1/4, bỏ bản dựng sẵn `HomeFeed`, tắt `GeckoEngine`
+     *   nếu đang rỗi, và đóng các socket TLS DoH/DoT đang nghỉ trên luồng nền `AppPools.bg`.
+     * - `fullEvict = true` (Chặng 2 / bấm đúp Back thoát / `TRIM_MEMORY_BACKGROUND`+ / `onLowMemory`): xoá sạch ảnh trong RAM,
+     *   xoá bộ nhớ đệm DNS + chi tiết phim (`ApiSite`, `NguonC`, `KkPhim`, `ImdbTop`, `HomeFeed`, `FilmTags`), tắt `GeckoEngine`
+     *   nếu rỗi, và đóng socket DoH cùng kết nối SQLite `Iptv` đang nghỉ trên `AppPools.bg`.
+     */
+    internal fun trimDefaultExternalCaches(
+        fullEvict: Boolean,
+        ioExecutor: Executor = AppPools.bg,
+    ) {
+        if (!fullEvict) {
+            ImageLoader.trimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            HomeFeed.clearPreloaded()
+            WebFetch.trimBackground()
+            ioExecutor.execute {
+                Doh.closeIdle()
+            }
+        } else {
+            ImageLoader.clearMemory()
+            Doh.clearCache()
+            WebFetch.trimBackground()
+            HomeFeed.clearPreloaded()
+            FilmTags.clearMemoryCache()
+            ApiSite.clearMemoryCache()
+            NguonC.clearMemoryCache()
+            KkPhim.clearMemoryCache()
+            ImdbTop.clearMemoryCache()
+            ioExecutor.execute {
+                Doh.closeIdle()
+                Iptv.closeIdleStores()
+            }
+        }
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
