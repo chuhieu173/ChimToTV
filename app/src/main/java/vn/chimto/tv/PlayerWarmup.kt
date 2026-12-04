@@ -1,0 +1,198 @@
+package vn.chimto.tv
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ComponentCallbacks2
+import android.content.Context
+import android.content.MutableContextWrapper
+import android.content.res.Configuration
+import android.graphics.Color
+import android.os.Looper
+import android.view.ViewGroup
+import android.webkit.WebSettings
+import android.webkit.WebView
+import java.util.concurrent.atomic.AtomicBoolean
+
+data class PlayerAssets(
+    val agent: String,
+    val focus: String,
+    val wrapper: String,
+    val hls: String,
+)
+
+/**
+ * Khởi động sẵn tài nguyên trình phát (assets + Chromium + 1 WebView rỗi dùng [MutableContextWrapper])
+ * trong thời gian nhàn rỗi ở màn chi tiết phim hoặc khi trỏ vào hàng «Xem tiếp», hoàn toàn không chạm tới
+ * lúc mở lạnh [MainActivity] (`WebViews: 0`).
+ */
+object PlayerWarmup {
+    private val assetsLock = Any()
+    @Volatile private var cachedAssets: PlayerAssets? = null
+
+    private val trimRegistered = AtomicBoolean(false)
+    private val warming = AtomicBoolean(false)
+    @Volatile private var uaWarmed = false
+    @Volatile private var pooledWebView: WebView? = null
+
+    /** Đọc và giữ trong RAM các tệp JS/HTML của trình phát (an toàn đa luồng). */
+    fun assets(context: Context): PlayerAssets {
+        cachedAssets?.let { return it }
+        val app = context.applicationContext
+        return synchronized(assetsLock) {
+            cachedAssets ?: run {
+                fun read(name: String) = app.assets.open(name).bufferedReader().use { it.readText() }
+                PlayerAssets(
+                    agent = read("player-agent.js"),
+                    focus = read("page-focus.js"),
+                    wrapper = read("player.html"),
+                    hls = read("hls.html"),
+                ).also { cachedAssets = it }
+            }
+        }
+    }
+
+    /**
+     * Gọi ở cuối `DetailActivity.onCreate`: đợi khung hình đầu tiên vẽ xong (`IdleHandler`) mới nạp assets +
+     * `WebSettings.getDefaultUserAgent` ở luồng nền, rồi tạo sẵn 1 `WebView` rỗi ở lần nhàn tiếp theo của luồng chính.
+     */
+    fun warmFromDetail(context: Context) {
+        val app = context.applicationContext
+        registerTrimCallbacksIfNeeded(app)
+        if (pooledWebView != null && cachedAssets != null && uaWarmed) return
+        runOnMainIdle {
+            scheduleBackgroundWarmup(app)
+        }
+    }
+
+    /**
+     * Gọi khi người xem di chuyển tiêu điểm vào thẻ «Xem tiếp» trên màn chính (không bao giờ gọi ở `MainActivity.onCreate`).
+     */
+    fun warmFromResumeFocus(context: Context) {
+        val app = context.applicationContext
+        registerTrimCallbacksIfNeeded(app)
+        if (pooledWebView != null && cachedAssets != null && uaWarmed) return
+        scheduleBackgroundWarmup(app)
+    }
+
+    /**
+     * Lấy `WebView` đã khởi tạo sẵn (nếu còn khoẻ) và gắn `baseContext = activity`, hoặc tạo mới tại chỗ.
+     * Bắt buộc gọi trên luồng giao diện chính.
+     */
+    fun acquireWebView(activity: Activity): WebView {
+        AppProxy.ensureWebViewProxy()
+        val pooled = pooledWebView
+        pooledWebView = null
+        if (pooled != null) {
+            try {
+                (pooled.parent as? ViewGroup)?.removeView(pooled)
+                (pooled.context as? MutableContextWrapper)?.baseContext = activity
+                // Chạm thử settings để chắc chắn WebView chưa bị hệ thống / trim huỷ ngầm
+                pooled.settings.javaScriptEnabled = true
+                return pooled
+            } catch (_: Throwable) {
+                runCatching {
+                    (pooled.context as? MutableContextWrapper)?.baseContext = activity.applicationContext
+                    pooled.destroy()
+                }
+            }
+        }
+        return WebView(activity)
+    }
+
+    private fun scheduleBackgroundWarmup(app: Context) {
+        if (pooledWebView != null && cachedAssets != null && uaWarmed) return
+        if (!warming.compareAndSet(false, true)) return
+        AppPools.bg.execute {
+            try {
+                runCatching { assets(app) }
+                if (!uaWarmed) {
+                    runCatching { WebSettings.getDefaultUserAgent(app) }
+                    uaWarmed = true
+                }
+                if (pooledWebView == null) {
+                    runOnMainIdle {
+                        try {
+                            createPooledIfNeeded(app)
+                        } finally {
+                            warming.set(false)
+                        }
+                    }
+                } else {
+                    warming.set(false)
+                }
+            } catch (_: Throwable) {
+                warming.set(false)
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createPooledIfNeeded(app: Context) {
+        if (pooledWebView != null) return
+        runCatching {
+            AppProxy.ensureWebViewProxy()
+            val web = WebView(MutableContextWrapper(app))
+            web.setBackgroundColor(Color.BLACK)
+            web.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+            }
+            pooledWebView = web
+        }
+    }
+
+    private fun discardPooledWebView(app: Context) {
+        val run = {
+            val web = pooledWebView
+            pooledWebView = null
+            if (web != null) {
+                runCatching {
+                    (web.parent as? ViewGroup)?.removeView(web)
+                    (web.context as? MutableContextWrapper)?.baseContext = app
+                    web.stopLoading()
+                    web.destroy()
+                }
+            }
+        }
+        val main = Looper.getMainLooper()
+        if (main != null && Looper.myLooper() == main) run() else mainHandler.post(run)
+    }
+
+    private fun registerTrimCallbacksIfNeeded(app: Context) {
+        if (!trimRegistered.compareAndSet(false, true)) return
+        app.registerComponentCallbacks(object : ComponentCallbacks2 {
+            @Suppress("DEPRECATION")
+            override fun onTrimMemory(level: Int) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                    level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                ) {
+                    discardPooledWebView(app)
+                }
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            override fun onLowMemory() {
+                discardPooledWebView(app)
+            }
+        })
+    }
+
+    private fun runOnMainIdle(block: () -> Unit) {
+        val main = Looper.getMainLooper()
+        if (main != null && Looper.myLooper() == main) {
+            Looper.myQueue().addIdleHandler {
+                block()
+                false
+            }
+        } else {
+            mainHandler.post {
+                Looper.myQueue().addIdleHandler {
+                    block()
+                    false
+                }
+            }
+        }
+    }
+}

@@ -104,6 +104,15 @@ class MainActivity : BaseActivity() {
     private var heroRow: GridRow? = null
     private var heroBackdropUrl: String? = null
     private val heroUpdate = Runnable { heroRow?.let(::renderHero) }
+    private var userInteracted = false
+    private var focusedResumeFilmUrl: String? = null
+    private val resumePrefetch = Runnable {
+        val filmUrl = focusedResumeFilmUrl ?: return@Runnable
+        if (isFinishing || isDestroyed) return@Runnable
+        val item = Prefs.historyFor(filmUrl) ?: return@Runnable
+        if (userInteracted) PlayerWarmup.warmFromResumeFocus(this)
+        PlayPrefetch.prefetchResume(item.filmUrl, item.epUrl)
+    }
     private val navInterpolator = DecelerateInterpolator()
 
     private val menuAdapter = MenuAdapter<Entry>(
@@ -588,6 +597,13 @@ class MainActivity : BaseActivity() {
     }
 
     override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+        if (e.action == KeyEvent.ACTION_DOWN && !userInteracted) {
+            userInteracted = true
+            if (focusedResumeFilmUrl != null) {
+                mainHandler.removeCallbacks(resumePrefetch)
+                mainHandler.postDelayed(resumePrefetch, RESUME_PREFETCH_DEBOUNCE_MS)
+            }
+        }
         keyUsed(e)
         if (PlayerActivity.mediaKey(e)) return true
         if (escapeAsBack(e)) return true
@@ -621,6 +637,16 @@ class MainActivity : BaseActivity() {
     // ---- Dynamic Cinema Hero Spotlight (TV Home) ----
 
     private fun onCellFocused(row: GridRow) {
+        if (row is FilmRow && row.resume) {
+            if (row.film.url != focusedResumeFilmUrl) {
+                focusedResumeFilmUrl = row.film.url
+                mainHandler.removeCallbacks(resumePrefetch)
+                mainHandler.postDelayed(resumePrefetch, RESUME_PREFETCH_DEBOUNCE_MS)
+            }
+        } else if (focusedResumeFilmUrl != null) {
+            focusedResumeFilmUrl = null
+            mainHandler.removeCallbacks(resumePrefetch)
+        }
         if (Screen.narrow(this) || !onHome()) return
         if (row == heroRow) return
         heroRow = row
@@ -783,6 +809,7 @@ class MainActivity : BaseActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(heroUpdate)
+        mainHandler.removeCallbacks(resumePrefetch)
         PlayerActivity.pipListeners -= pipChanged
         searchRun = null
         super.onDestroy()
@@ -1822,6 +1849,9 @@ class MainActivity : BaseActivity() {
 
         /** Chờ remote dừng di chuyển 110ms mới tải ảnh nền Hero Spotlight (giữ 60fps khi lướt nhanh). */
         const val HERO_DEBOUNCE_MS = 110L
+
+        /** Chờ remote dừng trên thẻ «Xem tiếp» 200ms rồi làm ấm WebView + tải sẵn tập đang xem dở. */
+        const val RESUME_PREFETCH_DEBOUNCE_MS = 200L
     }
 
     /**

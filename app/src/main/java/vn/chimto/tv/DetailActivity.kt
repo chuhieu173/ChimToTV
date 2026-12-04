@@ -76,7 +76,7 @@ class DetailActivity : BaseActivity() {
     private var descTruncated = false
     private val chunkSize = 50
 
-    private val adapter = EpisodeAdapter(::play)
+    private val adapter = EpisodeAdapter(::play, ::scheduleFocusPrefetch)
 
     /** Các hàng «Phim liên quan» (Related): nối sau danh sách tập trong cùng lưới — phim lẻ thấy ngay dưới nút Xem. */
     private val related = FilmGridAdapter(onClick = { openRelated(it.film) }, onNearEnd = {}, onRemove = {})
@@ -85,15 +85,38 @@ class DetailActivity : BaseActivity() {
     private var detail: FilmDetail? = null
     private var group: EpisodeGroup? = null
     private var ascending = true
+    private var playTarget: Episode? = null
+    private var latestTarget: Episode? = null
+    private var firstTarget: Episode? = null
+    private var focusedEpisode: Episode? = null
 
     /** Số tập đang gõ bằng phím số trên remote (nhảy tới sau khi ngừng gõ). */
     private var typed = ""
     private val handler = Handler(Looper.getMainLooper())
+    private val focusPrefetch = Runnable {
+        val d = detail ?: return@Runnable
+        val ep = focusedEpisode ?: return@Runnable
+        PlayPrefetch.prefetch(d, d.groupOf(ep.url) ?: group, ep)
+    }
     private val jumpTyped = Runnable {
         val n = typed.toIntOrNull()
         typed = ""
         showEpisodeLabel()
         n?.let(::jumpTo)
+    }
+
+    private fun scheduleFocusPrefetch(ep: Episode) {
+        focusedEpisode = ep
+        handler.removeCallbacks(focusPrefetch)
+        handler.postDelayed(focusPrefetch, 150L)
+    }
+
+    private fun bindButtonFocusPrefetch(btn: View, target: () -> Episode?) {
+        val prev = btn.onFocusChangeListener
+        btn.setOnFocusChangeListener { v, has ->
+            prev?.onFocusChange(v, has)
+            if (has) target()?.let(::scheduleFocusPrefetch)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -149,8 +172,19 @@ class DetailActivity : BaseActivity() {
         episodes.adapter = ConcatAdapter(adapter, related)
         episodes.itemAnimator = null
         btnRelated.setOnClickListener { jumpToRelated() }
+        bindButtonFocusPrefetch(btnPlay) { playTarget }
+        bindButtonFocusPrefetch(btnLatest) { latestTarget }
+        bindButtonFocusPrefetch(btnFirst) { firstTarget }
         // Màn TV thấp: chọn phim trong hàng liên quan thì tiêu đề hàng (trong lưới) bị cuộn khuất → dòng nhãn trên lưới ghi tên hàng
-        episodes.viewTreeObserver.addOnGlobalFocusChangeListener { _, now -> showSection(now) }
+        episodes.viewTreeObserver.addOnGlobalFocusChangeListener { _, now ->
+            showSection(now)
+            if (now !== btnPlay && now !== btnLatest && now !== btnFirst &&
+                (now == null || episodes.findContainingViewHolder(now) !is EpisodeAdapter.Holder)
+            ) {
+                focusedEpisode = null
+                handler.removeCallbacks(focusPrefetch)
+            }
+        }
 
         btnOrder.setOnClickListener {
             ascending = !ascending
@@ -161,6 +195,7 @@ class DetailActivity : BaseActivity() {
         findViewById<View>(R.id.btnWeb).setOnClickListener { startActivity(WebActivity.intent(this, url)) }
         showSources()
         load()
+        PlayerWarmup.warmFromDetail(this)
     }
 
     /** Hộp thoại đọc toàn bộ nội dung phim — không làm phình phần đầu che mất danh sách tập. */
@@ -336,6 +371,7 @@ class DetailActivity : BaseActivity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(jumpTyped)
+        handler.removeCallbacks(focusPrefetch)
         super.onDestroy()
     }
 
@@ -673,6 +709,9 @@ class DetailActivity : BaseActivity() {
         btnFirst.setOnClickListener { play(eps.first()) }
 
         val primary = resume ?: latest
+        playTarget = primary
+        latestTarget = latest.takeIf { btnLatest.visibility == View.VISIBLE }
+        firstTarget = eps.first().takeIf { btnFirst.visibility == View.VISIBLE }
         PlayPrefetch.prefetch(d, d.groupOf(primary.url) ?: group, primary)
     }
 
@@ -699,6 +738,9 @@ class DetailActivity : BaseActivity() {
         btnFirst.setOnClickListener { play(first) }
 
         val primary = resume ?: first
+        playTarget = primary
+        latestTarget = latest.takeIf { btnLatest.visibility == View.VISIBLE }
+        firstTarget = first.takeIf { btnFirst.visibility == View.VISIBLE }
         PlayPrefetch.prefetch(d, d.groupOf(primary.url) ?: group, primary)
     }
 
@@ -708,7 +750,10 @@ class DetailActivity : BaseActivity() {
     }
 }
 
-class EpisodeAdapter(private val onClick: (Episode) -> Unit) : RecyclerView.Adapter<EpisodeAdapter.Holder>() {
+class EpisodeAdapter(
+    private val onClick: (Episode) -> Unit,
+    private val onFocus: ((Episode) -> Unit)? = null,
+) : RecyclerView.Adapter<EpisodeAdapter.Holder>() {
     companion object {
         private val NUMBER = Regex("""\d+""")
         fun numberOf(title: String): Int? = NUMBER.find(title)?.value?.toIntOrNull()
@@ -769,8 +814,8 @@ class EpisodeAdapter(private val onClick: (Episode) -> Unit) : RecyclerView.Adap
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
         val tv = LayoutInflater.from(parent.context).inflate(R.layout.item_episode, parent, false) as TextView
-        tv.focusZoom(1.04f)
         val holder = Holder(tv)
+        tv.focusZoom(1.04f) { has -> if (has) holder.bound?.let { onFocus?.invoke(it) } }
         tv.setOnClickListener { holder.bound?.let(onClick) }
         return holder
     }
