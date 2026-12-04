@@ -287,11 +287,21 @@ object PlayPrefetch {
             if (!mime.contains("html", ignoreCase = true)) return null
 
             val setCookies = ArrayList<String>()
+            var idx = 0
+            while (true) {
+                val k = c.getHeaderFieldKey(idx)
+                val v = c.getHeaderField(idx)
+                if (k == null && v == null) break
+                if (k != null && v != null && k.equals("Set-Cookie", ignoreCase = true)) {
+                    setCookies.add(v)
+                }
+                idx++
+            }
             val outHeaders = HashMap<String, String>()
             for ((k, values) in c.headerFields) {
                 if (k == null || values.isNullOrEmpty()) continue
                 if (k.equals("Set-Cookie", ignoreCase = true)) {
-                    setCookies.addAll(values.filterNotNull())
+                    if (setCookies.isEmpty()) setCookies.addAll(values.filterNotNull())
                     continue
                 }
                 if (k.lowercase() in EMBED_DROP_HEADERS || k.startsWith("X-Android", ignoreCase = true)) continue
