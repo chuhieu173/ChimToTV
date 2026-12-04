@@ -37,6 +37,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.ceil
 
@@ -56,6 +57,20 @@ class LiveActivity : BaseActivity() {
     companion object {
         private const val SNIFF_TTL = 10 * 60 * 1000L
         private const val HIDE_MS = 6000L
+        private val liveRefs = ArrayList<WeakReference<LiveActivity>>()
+
+        /** Chặng 1 khi app ở nền: giải phóng hẳn bộ giải mã phần cứng ExoPlayer của các màn Truyền hình đang dừng. */
+        fun releaseCodecInBackground() {
+            val it = liveRefs.iterator()
+            while (it.hasNext()) {
+                val a = it.next().get()
+                if (a == null || a.isFinishing || a.isDestroyed) {
+                    it.remove()
+                } else {
+                    a.releaseCodecIfStopped()
+                }
+            }
+        }
 
         /** Mở kênh ở vị trí [index] của danh sách lọc [filter] (lưới kênh / bảng kênh dùng cùng thứ tự). */
         fun open(a: Activity, filter: ChannelFilter, index: Int, channelId: Long) {
@@ -250,12 +265,9 @@ class LiveActivity : BaseActivity() {
         })
         video.setOnTouchListener { _, ev -> gestures.onTouchEvent(ev); true }
 
-        player = ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
-            .build().also {
-                it.addListener(listener)
-                video.player = it
-            }
+        liveRefs.removeAll { it.get() == null || it.get() === this }
+        liveRefs.add(WeakReference(this))
+        ensurePlayer()
 
         pager = ChannelPager(ChannelFilter.from(intent))
         pager.onRange = { start, n -> panelAdapter.notifyItemRangeChanged(start, n) }
@@ -281,11 +293,31 @@ class LiveActivity : BaseActivity() {
         mainHandler.post(ticker)
     }
 
+    private fun ensurePlayer(): ExoPlayer = player ?: ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+        .build().also {
+            player = it
+            it.addListener(listener)
+            video.player = it
+        }
+
+    private fun releaseCodecIfStopped() {
+        if (!stopped || closed || isFinishing || isDestroyed) return
+        val p = player ?: return
+        video.player = null
+        p.stop()
+        p.clearMediaItems()
+        p.release()
+        player = null
+    }
+
     override fun onDestroy() {
+        liveRefs.removeAll { it.get() == null || it.get() === this }
         Iptv.unlisten(changed)
         mainHandler.removeCallbacks(ticker)
         mainHandler.removeCallbacks(hide)
         mainHandler.removeCallbacks(digitsGo)
+        video.player = null
         player?.release()
         player = null
         super.onDestroy()
@@ -309,14 +341,15 @@ class LiveActivity : BaseActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (stopped && !closed) {
+        if (closed || isFinishing || isDestroyed) return
+        if (stopped) {
             stopped = false
             mainHandler.removeCallbacks(ticker)
             mainHandler.post(ticker)
         }
         // Quay lại app sau ≥ 30 phút phải hỏi "Ai đang xem?": onResume (BaseActivity) đưa về màn chính — đừng mở luồng
         if (AppUse.isIdleReturn(this) && ProfileUi.mustAsk()) return
-        if (pausedLive && !closed) {
+        if (pausedLive) {
             pausedLive = false
             reopens = 0
             // Hết giờ xem (màn «Hết giờ xem» còn đó, hoặc tới giờ lúc app ở nền): không mở lại luồng sau màn chặn — cho xem thêm
@@ -325,6 +358,7 @@ class LiveActivity : BaseActivity() {
                 checkLimit()
                 return
             }
+            ensurePlayer()
             if (channel == null) playChannelAt(index) else openSource()
         }
     }
@@ -474,8 +508,9 @@ class LiveActivity : BaseActivity() {
 
     /** Mở một nguồn đã biết loại: hls | dash | progressive (FLV / TS liền / MP4 / MKV / đài MP3 · AAC…). */
     private fun start(url: String, kind: String, codec: String?, t: Int) {
+        if (closed || isFinishing || isDestroyed) return
         val c = channel ?: return
-        val p = player ?: return
+        val p = ensurePlayer()
         srcKind = kind
         TvLog.i("Truyền hình: ${c.n} (nguồn ${source + 1}/${c.urls.size}) $kind${codec?.let { " $it" } ?: ""} $url")
         val item = MediaItem.Builder().setUri(url).apply {

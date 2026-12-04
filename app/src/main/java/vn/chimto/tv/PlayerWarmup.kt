@@ -142,7 +142,17 @@ object PlayerWarmup {
         }
     }
 
+    /** Giải phóng WebView dựng sẵn và các chuỗi JS/HTML trong RAM khi ứng dụng lùi vào nền. */
+    fun trimBackground(context: Context) {
+        val app = context.applicationContext ?: context
+        synchronized(assetsLock) {
+            cachedAssets = null
+        }
+        discardPooledWebView(app)
+    }
+
     private fun discardPooledWebView(app: Context) {
+        if (pooledWebView == null) return
         val run = {
             val web = pooledWebView
             pooledWebView = null
@@ -164,7 +174,9 @@ object PlayerWarmup {
         app.registerComponentCallbacks(object : ComponentCallbacks2 {
             @Suppress("DEPRECATION")
             override fun onTrimMemory(level: Int) {
-                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+                    trimBackground(app)
+                } else if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
                     level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
                 ) {
                     discardPooledWebView(app)
@@ -174,7 +186,7 @@ object PlayerWarmup {
             override fun onConfigurationChanged(newConfig: Configuration) = Unit
 
             override fun onLowMemory() {
-                discardPooledWebView(app)
+                trimBackground(app)
             }
         })
     }

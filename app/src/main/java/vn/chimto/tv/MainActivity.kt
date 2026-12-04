@@ -2099,8 +2099,9 @@ class MainActivity : BaseActivity() {
         }
         val now = System.currentTimeMillis()
         if (now - lastBack < 2000) {
-            PlayerActivity.closeMini()
-            super.onBackPressed()
+            PlayerActivity.closeAll()
+            AppMemoryReaper.onExplicitExit()
+            finish()
         } else {
             lastBack = now
             toast("Nhấn Back lần nữa để thoát")

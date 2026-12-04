@@ -27,6 +27,7 @@ class App : Application() {
         prewarmDns()
         AutoClear.init(this)
         AppUse.init(this)
+        AppMemoryReaper.init(this)
         IptvReminders.attach(this) // nhắc giờ phát / bóng lăn
         // Keep IPTV & SyncNet crash-safe while moving non-critical cold-start work off the main thread when idle.
         if (Prefs.iptvGet("iptv_lists").isNullOrBlank()) {
@@ -40,6 +41,20 @@ class App : Application() {
         } else {
             // Paired: bind ServerSocket + NSD off the cold-start critical path (still well before syncSoon(1500)).
             AppPools.bg.execute { SyncNet.init(this) }
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (isMainProcess()) {
+            AppMemoryReaper.onTrimMemory(this, level)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (isMainProcess()) {
+            AppMemoryReaper.onLowMemory(this)
         }
     }
 

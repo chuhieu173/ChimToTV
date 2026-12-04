@@ -104,6 +104,9 @@ class PlayerActivity : BaseActivity() {
         private var currentRef: WeakReference<PlayerActivity>? = null
         private val current: PlayerActivity? get() = currentRef?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
+        /** Phim đang thu nhỏ trong hình trong hình của hệ thống (Android PiP) — bộ thu hồi nền không can thiệp. */
+        val isInSystemPip: Boolean get() = current?.let { it.inPip || it.inPipNow() } == true
+
         /** Màn khác (màn chính) cập nhật khi phim vào / ra khỏi cửa sổ nhỏ. */
         val pipListeners = ArrayList<() -> Unit>()
 
@@ -142,11 +145,27 @@ class PlayerActivity : BaseActivity() {
             current?.takeIf { it.mini }?.finish()
         }
 
-        /** Rời hẳn app (Home, mở app khác) lúc phim ở cửa sổ nhỏ trong app: dừng phim, lưu chỗ xem. */
+        /** Đóng hẳn trình phát (khi người xem bấm đúp Back thoát app hoặc tới Chặng 2 thu hồi RAM ở nền): lưu chỗ xem rồi đóng. */
+        fun closeAll() {
+            val p = current ?: return
+            p.savePosition()
+            if (!p.saveDisabled) p.session?.save(System.currentTimeMillis())
+            p.session = null
+            p.finish()
+        }
+
+        /** Chặng 1 khi app ở nền: lưu chính xác giây đang xem rồi giải phóng ExoPlayer / WebView nhưng giữ vỏ màn trình phát. */
+        fun suspendInBackground() {
+            current?.suspendMediaIfStopped()
+        }
+
+        /** Rời hẳn app (Home, mở app khác) lúc phim ở cửa sổ nhỏ trong app: dừng phim, lưu chỗ xem, ngừng nhịp đọc 1 s. */
         fun appLeft() {
             val p = current?.takeIf { it.mini } ?: return
             p.cmd("pause")
             p.savePosition()
+            mainHandler.removeCallbacks(p.poll)
+            p.pauseWebViewDelayed()
         }
 
         /**
@@ -380,6 +399,9 @@ class PlayerActivity : BaseActivity() {
     private var state: PlayState? = null
     private var started = false
     private var resumeAt = 0
+    private var suspendedInBg = false
+    private var suspendedResumeSec = 0
+    private var exactResumeOnce = false
 
     /**
      * Đã ra lệnh tua tới chỗ xem dở (resumeAt) mà trình phát chưa tua xong — TV chậm có khi mất hàng chục giây. Trong
@@ -458,6 +480,23 @@ class PlayerActivity : BaseActivity() {
         }
     }
     private val hideOsd = Runnable { osd.visibility = View.GONE }
+    private val pauseWebViewRun = Runnable {
+        if (!isFinishing && !isDestroyed && !inPipNow()) {
+            webView?.onPause()
+        }
+    }
+
+    private fun pauseWebViewDelayed() {
+        mainHandler.removeCallbacks(pauseWebViewRun)
+        if (webView == null) return
+        if (isFinishing) {
+            webView?.onPause()
+        } else {
+            // Chờ 120 ms để khung iframe chéo tên miền (streamfree…) kịp nhận postMessage('pause') và nhả AudioFocus = GAIN
+            mainHandler.postDelayed(pauseWebViewRun, 120L)
+        }
+    }
+
     private val flushSeek = Runnable {
         val target = seekTarget ?: return@Runnable
         seekTarget = null
@@ -572,6 +611,9 @@ class PlayerActivity : BaseActivity() {
         val epUrl = intent.getStringExtra("ep") ?: return
         if (film == filmUrl && epUrl == episodes.getOrNull(index)?.url) return // đúng tập đang phát: phát tiếp
         setIntent(intent)
+        suspendedInBg = false
+        suspendedResumeSec = 0
+        exactResumeOnce = false
         hidePanel()
         hideTouch()
         token++ // bỏ kết quả tải trang tập / server của phim cũ
@@ -796,10 +838,11 @@ class PlayerActivity : BaseActivity() {
         i: Int,
         preSrc: Future<EpisodeSource?>? = null,
         preEpUrl: String? = null,
+        minResumeAt: Int = 0,
     ) {
         // Người đang xem đã hết giờ xem (WatchLimit): chưa mở tập, hỏi mã phụ huynh trước
         WatchLimit.block()?.let { b ->
-            showLimit(b) { openEpisode(i, preSrc, preEpUrl) }
+            showLimit(b) { openEpisode(i, preSrc, preEpUrl, minResumeAt) }
             return
         }
         openAt = System.currentTimeMillis()
@@ -816,7 +859,7 @@ class PlayerActivity : BaseActivity() {
         panelTitle.text = osdTitle.text
         miniCaption()
         for (j in 0 until groupRow.childCount) groupRow.getChildAt(j).let { it.isActivated = it.tag == group?.name }
-        resumeAt = Prefs.position(ep.url)
+        resumeAt = maxOf(Prefs.position(ep.url), minResumeAt)
         introDone = false
         if (!Prefs.privateMode) Prefs.addHistory(HistoryItem(d.url, d.title, d.poster, ep.title, ep.url, System.currentTimeMillis()))
         HomeFeed.markSeen(d)
@@ -1583,7 +1626,9 @@ class PlayerActivity : BaseActivity() {
             started = true
             trace("video chạy t=${s.t.toInt()}, báo trước $startHint")
             hideLoading()
-            if (resumeAt > 30 && (s.d <= 0 || resumeAt < s.d - 30)) {
+            val forceExactResume = exactResumeOnce
+            exactResumeOnce = false
+            if ((resumeAt > 30 && (s.d <= 0 || resumeAt < s.d - 30)) || (forceExactResume && resumeAt > 0)) {
                 introDone = true // xem tiếp đúng chỗ, không tua thêm qua nhạc mở đầu
                 // Trình phát đã bắt đầu đúng chỗ (app báo trước) thì khỏi tua lại
                 if (abs(s.t - resumeAt) > 10) {
@@ -1729,7 +1774,7 @@ class PlayerActivity : BaseActivity() {
 
     /** Chỗ bắt đầu báo trước cho lần nạp trang này: chỗ xem dở; hoặc hết nhạc mở đầu nếu nhạc nằm ngay đầu tập. */
     private fun startFor(): Int {
-        if (resumeAt > 30) return resumeAt
+        if (resumeAt > 30 || (exactResumeOnce && resumeAt > 0)) return resumeAt
         val (start, end) = Prefs.intro(introKey) ?: return 0
         return if (!introDone && start <= 1 && end > start) end else 0
     }
@@ -2472,6 +2517,12 @@ class PlayerActivity : BaseActivity() {
 
     /** Nút của cửa sổ nhỏ / phím media bấm ở màn khác. */
     private fun pipCommand(what: String) {
+        if (mini) {
+            mainHandler.removeCallbacks(pauseWebViewRun)
+            webView?.onResume()
+            mainHandler.removeCallbacks(poll)
+            mainHandler.post(poll)
+        }
         when (what) {
             "toggle" -> cmd(if (started) "toggle" else "play")
             "play" -> cmd("play")
@@ -2520,15 +2571,103 @@ class PlayerActivity : BaseActivity() {
 
     // ---- Vòng đời ----
 
+    private fun suspendMediaIfStopped() {
+        if (!stopped || inPipNow() || isFinishing || isDestroyed || (exo == null && webView == null)) return
+        val sec = when {
+            resumePending -> resumeAt
+            seekTarget != null -> seekTarget!!.roundToInt()
+            started && state != null -> state!!.t.roundToInt()
+            currentTime() != null -> currentTime()!!
+            episodeUrl.isNotEmpty() -> maxOf(resumeAt, Prefs.position(episodeUrl))
+            else -> resumeAt
+        }.coerceAtLeast(0)
+        val fUrl = detail?.url ?: if (::filmUrl.isInitialized) filmUrl else ""
+        if (!saveDisabled && !Prefs.privateMode && sec > 0 && episodeUrl.isNotEmpty() && fUrl.isNotEmpty()) {
+            val s = state
+            val done = s != null && started && (s.ended || (s.d > 0 && s.t > s.d - 90))
+            if (!done) Prefs.savePosition(episodeUrl, sec, fUrl)
+        }
+        if (!saveDisabled) session?.save(System.currentTimeMillis())
+        session = null
+
+        if (mini) {
+            finish()
+            return
+        }
+
+        suspendedResumeSec = sec
+        suspendedInBg = true
+
+        mainHandler.removeCallbacks(poll)
+        mainHandler.removeCallbacks(flushSeek)
+        mainHandler.removeCallbacks(flushPushedState)
+        mainHandler.removeCallbacks(pauseWebViewRun)
+        if (customView != null) hideCustomView()
+
+        token++
+        pageLoad++
+        nextPrefetched = false
+        nativeMode = false
+        nativeVideo = null
+        nativeSrc = null
+        nativeFallbackTried = false
+        embedUrl = null
+        hlsUrl = null
+        state = null
+        started = false
+        resumePending = false
+        seekTarget = null
+        pushedLoadId = -1
+        pushedStateJson = null
+        pushedSubNote = null
+
+        exoView.player = null
+        exo?.let {
+            it.stop()
+            it.clearMediaItems()
+            it.release()
+        }
+        exo = null
+
+        webView?.let { w ->
+            MiniPlayer.release(w)
+            (w.parent as? ViewGroup)?.removeView(w)
+            (w.context as? MutableContextWrapper)?.baseContext = applicationContext
+            w.onPause()
+            w.stopLoading()
+            w.loadUrl("about:blank")
+            w.destroy()
+        }
+        webView = null
+        webBlank = true
+    }
+
     override fun onStart() {
         super.onStart()
         stopped = false
+        if (isFinishing || isDestroyed) return
+        if (suspendedInBg) {
+            suspendedInBg = false
+            val sec = suspendedResumeSec
+            suspendedResumeSec = 0
+            if (sec > 0) {
+                resumeAt = maxOf(resumeAt, sec)
+                exactResumeOnce = true
+            }
+            if (AppUse.isIdleReturn(this) && ProfileUi.mustAsk()) return
+            if (detail != null && episodes.isNotEmpty()) {
+                openEpisode(index.coerceIn(0, episodes.lastIndex), minResumeAt = sec)
+            } else if (::filmUrl.isInitialized && episodeUrl.isNotEmpty()) {
+                load(filmUrl, episodeUrl)
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         leftPip = false
         exitMini() // phóng to từ cửa sổ nhỏ trong app
+        mainHandler.removeCallbacks(pauseWebViewRun)
         webView?.onResume()
         mainHandler.removeCallbacks(poll)
         mainHandler.post(poll)
@@ -2546,7 +2685,7 @@ class PlayerActivity : BaseActivity() {
         }
         cmd("pause")
         mainHandler.removeCallbacks(poll)
-        webView?.onPause()
+        pauseWebViewDelayed()
         super.onPause()
     }
 
@@ -2563,6 +2702,7 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
         mainHandler.removeCallbacks(pipClosedCheck)
+        mainHandler.removeCallbacks(pauseWebViewRun)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)
         if (currentRef?.get() === this) currentRef = null
         webView?.let { MiniPlayer.release(it) }
