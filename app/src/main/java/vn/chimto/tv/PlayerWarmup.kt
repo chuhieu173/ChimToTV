@@ -75,28 +75,30 @@ object PlayerWarmup {
     }
 
     /**
-     * Lấy `WebView` đã khởi tạo sẵn (nếu còn khoẻ) và gắn `baseContext = activity`, hoặc tạo mới tại chỗ.
+     * Lấy `WebView` đã khởi tạo sẵn (nếu còn khoẻ) hoặc tạo mới tại chỗ, luôn giữ `MutableContextWrapper(applicationContext)`
+     * để Chromium không bao giờ ghim `DecorView` / `Activity` vào bảng gốc tĩnh sau khi trình phát đã huỷ.
      * Bắt buộc gọi trên luồng giao diện chính.
      */
     fun acquireWebView(activity: Activity): WebView {
+        val app = activity.applicationContext ?: activity
         AppProxy.ensureWebViewProxy()
         val pooled = pooledWebView
         pooledWebView = null
         if (pooled != null) {
             try {
                 (pooled.parent as? ViewGroup)?.removeView(pooled)
-                (pooled.context as? MutableContextWrapper)?.baseContext = activity
+                (pooled.context as? MutableContextWrapper)?.baseContext = app
                 // Chạm thử settings để chắc chắn WebView chưa bị hệ thống / trim huỷ ngầm
                 pooled.settings.javaScriptEnabled = true
                 return pooled
             } catch (_: Throwable) {
                 runCatching {
-                    (pooled.context as? MutableContextWrapper)?.baseContext = activity.applicationContext
+                    (pooled.context as? MutableContextWrapper)?.baseContext = app
                     pooled.destroy()
                 }
             }
         }
-        return WebView(activity)
+        return WebView(MutableContextWrapper(app))
     }
 
     private fun scheduleBackgroundWarmup(app: Context) {

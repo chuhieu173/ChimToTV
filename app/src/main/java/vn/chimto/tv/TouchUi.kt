@@ -220,4 +220,11 @@ abstract class BaseActivity : Activity() {
 
     /** Đổi giữa chạm / remote (vd Duyệt web ẩn con trỏ của remote khi đang chạm). */
     protected open fun onTouchUiChanged(active: Boolean) = Unit
+
+    override fun onDestroy() {
+        findViewById<View>(android.R.id.content)?.setOnApplyWindowInsetsListener(null)
+        touchBack = null
+        touchBackSlot = null
+        super.onDestroy()
+    }
 }

@@ -480,19 +480,49 @@ class PlayerActivity : BaseActivity() {
         }
     }
     private val hideOsd = Runnable { osd.visibility = View.GONE }
+
+    /**
+     * Chromium (`MediaSessionImpl`) và Media3 giữ `AudioFocus = GAIN` ngay cả sau khi video đã `pause()` + `webView.onPause()`.
+     * Xin tạm `AUDIOFOCUS_GAIN` dài hạn rồi nhả ngay lập tức để `MediaFocusControl` đẩy `AUDIOFOCUS_LOSS` xuống trình phát và
+     * làm sạch ngăn xếp `AudioFocus` về `none` trong ~130 ms sau khi bấm Home / thoát.
+     */
+    private fun abandonPlayerAudioFocus() {
+        if (inPipNow()) return
+        val am = applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (Build.VERSION.SDK_INT >= 26) {
+            val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setOnAudioFocusChangeListener {}
+                .build()
+            am.requestAudioFocus(req)
+            am.abandonAudioFocusRequest(req)
+        } else {
+            @Suppress("DEPRECATION")
+            val l = AudioManager.OnAudioFocusChangeListener {}
+            @Suppress("DEPRECATION")
+            am.requestAudioFocus(l, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(l)
+        }
+    }
+
     private val pauseWebViewRun = Runnable {
         if (!isFinishing && !isDestroyed && !inPipNow()) {
             webView?.onPause()
+            if (!webBlank || exo != null) abandonPlayerAudioFocus()
         }
     }
 
     private fun pauseWebViewDelayed() {
         mainHandler.removeCallbacks(pauseWebViewRun)
-        if (webView == null) return
+        if (webView == null) {
+            if (exo != null) abandonPlayerAudioFocus()
+            return
+        }
         if (isFinishing) {
             webView?.onPause()
+            if (!webBlank || exo != null) abandonPlayerAudioFocus()
         } else {
-            // Chờ 120 ms để khung iframe chéo tên miền (streamfree…) kịp nhận postMessage('pause') và nhả AudioFocus = GAIN
+            // Chờ 120 ms để khung iframe chéo tên miền (streamfree…) kịp nhận postMessage('pause') trước khi đóng băng JS và nhả AudioFocus
             mainHandler.postDelayed(pauseWebViewRun, 120L)
         }
     }
@@ -711,8 +741,9 @@ class PlayerActivity : BaseActivity() {
     // ---- Chèn agent vào tài liệu iframe của trình phát (chạy ở luồng nền của WebView) ----
 
     private fun intercept(req: WebResourceRequest): WebResourceResponse? {
-        if (req.url.path == HLS_JS) return WebResourceResponse("application/javascript", "utf-8", assets.open("hls.light.min.js"))
-        if (req.url.path == HLS_FULL_JS) return WebResourceResponse("application/javascript", "utf-8", assets.open("hls.min.js"))
+        val appAssets = applicationContext.assets
+        if (req.url.path == HLS_JS) return WebResourceResponse("application/javascript", "utf-8", appAssets.open("hls.light.min.js"))
+        if (req.url.path == HLS_FULL_JS) return WebResourceResponse("application/javascript", "utf-8", appAssets.open("hls.min.js"))
         if (AdBlock.isAd(req.url.host)) return AdBlock.empty()
         if (req.isForMainFrame || req.method != "GET") return null
         val url = req.url.toString()
@@ -2569,7 +2600,18 @@ class PlayerActivity : BaseActivity() {
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
     }
 
-    // ---- Vòng đời ----
+    private fun destroyPlayerWebView(w: WebView) {
+        MiniPlayer.release(w)
+        (w.parent as? ViewGroup)?.removeView(w)
+        (w.context as? MutableContextWrapper)?.baseContext = applicationContext
+        runCatching { w.removeJavascriptInterface("__chimtoNative") }
+        w.webChromeClient = null
+        w.webViewClient = WebViewClient()
+        w.onPause()
+        w.stopLoading()
+        w.loadUrl("about:blank")
+        w.destroy()
+    }
 
     private fun suspendMediaIfStopped() {
         if (!stopped || inPipNow() || isFinishing || isDestroyed || (exo == null && webView == null)) return
@@ -2629,15 +2671,7 @@ class PlayerActivity : BaseActivity() {
         }
         exo = null
 
-        webView?.let { w ->
-            MiniPlayer.release(w)
-            (w.parent as? ViewGroup)?.removeView(w)
-            (w.context as? MutableContextWrapper)?.baseContext = applicationContext
-            w.onPause()
-            w.stopLoading()
-            w.loadUrl("about:blank")
-            w.destroy()
-        }
+        webView?.let(::destroyPlayerWebView)
         webView = null
         webBlank = true
     }
@@ -2699,13 +2733,14 @@ class PlayerActivity : BaseActivity() {
     override fun onDestroy() {
         WatchLimit.flush()
         mainHandler.removeCallbacks(poll)
+        mainHandler.removeCallbacks(hideOsd)
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
         mainHandler.removeCallbacks(pipClosedCheck)
         mainHandler.removeCallbacks(pauseWebViewRun)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)
         if (currentRef?.get() === this) currentRef = null
-        webView?.let { MiniPlayer.release(it) }
+        val hadActiveMedia = !webBlank || exo != null
         MiniPlayer.release(exoView)
         nativeMode = false
         exoView.player = null
@@ -2714,14 +2749,12 @@ class PlayerActivity : BaseActivity() {
         mini = false
         inPip = false
         token++
-        webView?.let { w ->
-            (w.parent as? ViewGroup)?.removeView(w)
-            (w.context as? MutableContextWrapper)?.baseContext = applicationContext
-            w.stopLoading()
-            w.destroy()
-        }
+        webView?.let(::destroyPlayerWebView)
         webView = null
+        if (hadActiveMedia) abandonPlayerAudioFocus()
         super.onDestroy()
+        findViewById<ViewGroup>(android.R.id.content)?.removeAllViews()
+        (window?.decorView as? ViewGroup)?.removeAllViews()
         pipListeners.toList().forEach { it() }
     }
 }
