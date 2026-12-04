@@ -61,6 +61,21 @@
     var b = best();
     if (b && b !== current) apply(b);
   }
+  var rafPending = false;
+  function scheduleTick() {
+    if (rafPending) return;
+    rafPending = true;
+    var run = function () { rafPending = false; tick(); };
+    if (window.requestAnimationFrame) requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
   tick();
+  if (window.MutationObserver && document.documentElement) {
+    try {
+      new MutationObserver(scheduleTick).observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'class', 'style']
+      });
+    } catch (e) {}
+  }
   setInterval(tick, 700);
 })();

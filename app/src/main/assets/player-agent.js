@@ -6,6 +6,14 @@
 (function () {
   if (window.__chimtoAgent) return;
   window.__chimtoAgent = 1;
+  if (typeof location !== 'undefined' && location && location.hostname && location.hostname.indexOf('streamfree') !== -1) {
+    try {
+      if (!localStorage.getItem('__chimtoCdnV2')) {
+        localStorage.clear();
+        localStorage.setItem('__chimtoCdnV2', '1');
+      }
+    } catch (e) {}
+  }
   var isTop = window.top === window;
   var userActed = false, restarted = false;
   // Màn hình khoá / Trung tâm điều khiển / tai nghe (bản iPad): tên phim do app gửi ('meta'), tập trước / sau bấm ở đó
@@ -28,10 +36,14 @@
   // hình. JW chỉ cho qua hlsjsConfig.onHlsInit (không cho maxBufferLength) và trang có onHlsInit riêng, nên bọc
   // jwplayer(...).setup: chạy onHlsInit của trang trước rồi nâng bộ đệm lên 120 s, bỏ qua lệnh ép về mức quá nhỏ
   // (vẫn để hls.js tự hạ khi TV hết bộ nhớ video), chỉ giữ 30 s đã xem cho đỡ tốn RAM.
-  var BUFFER = 120, BUFFER_FLOOR = 10;
+  var BUFFER_INIT = 22, BUFFER_4K = 60, BUFFER_HD = 120, BUFFER_FLOOR = 10;
+  var hlsList = [];
   function bigBuffer(hls) {
+    if (!hls || !hls.config || hls.__chimtoBuf) return;
+    hls.__chimtoBuf = 1;
     var c = hls.config, max = 600;
-    c.maxBufferLength = BUFFER;
+    c.startFragPrefetch = true;
+    c.maxBufferLength = BUFFER_INIT;
     c.backBufferLength = 30;
     try {
       Object.defineProperty(c, 'maxMaxBufferLength', {
@@ -40,15 +52,19 @@
         set: function (v) { if (v >= BUFFER_FLOOR) max = v; }
       });
     } catch (e) { c.maxMaxBufferLength = max; }
-    window.__chimtoBuffer = BUFFER;
+    window.__chimtoBuffer = c.maxBufferLength;
+    hlsList.push(hls);
   }
   // Chỗ bắt đầu app báo trước (xem tiếp / đã đánh dấu nhạc mở đầu): trình phát tải thẳng đoạn ở chỗ đó, khỏi tải đoạn
   // đầu tập (mỗi đoạn 10–19 s, CDN chậm có khi mất 6–7 giây) rồi mới tua.
   var START = window.__chimtoStart || 0;
   // JW tự gọi hls.startLoad(0) (bỏ qua starttime) → lần tải đầu tiên không có vị trí thì bắt đầu ở START
   function startAt(hls) {
-    hls.config.startPosition = START;
+    if (!hls || hls.__chimtoStart) return;
+    hls.__chimtoStart = 1;
+    if (hls.config) hls.config.startPosition = START;
     var orig = hls.startLoad, first = true;
+    if (typeof orig !== 'function') return;
     hls.startLoad = function (pos) {
       if (first) { first = false; if (!(pos > 0)) pos = START; }
       return orig.call(this, pos);
@@ -56,11 +72,14 @@
   }
   function patchSetup(cfg) {
     if (!cfg || typeof cfg !== 'object') return cfg;
+    cfg.autostart = true;
+    cfg.preload = 'auto';
     if (START > 0) {
       cfg.starttime = START;
       if (Array.isArray(cfg.playlist)) cfg.playlist.forEach(function (p) { if (p && typeof p === 'object') p.starttime = START; });
     }
     var h = cfg.hlsjsConfig || (cfg.hlsjsConfig = {});
+    h.startFragPrefetch = true;
     var theirs = h.onHlsInit;
     h.onHlsInit = function (hls) {
       if (typeof theirs === 'function') try { theirs(hls); } catch (e) {}
@@ -68,6 +87,26 @@
       if (START > 0) try { startAt(hls); } catch (e) {}
     };
     return cfg;
+  }
+  function bindJwEvents(inst) {
+    if (!inst || inst.__chimtoEvents) return;
+    inst.__chimtoEvents = 1;
+    try {
+      if (typeof inst.once === 'function') {
+        inst.once('ready', function () {
+          if (!userActed && !adPlaying()) {
+            try { inst.play(true); } catch (e) {}
+          }
+          pushNow();
+        });
+      }
+      if (typeof inst.on === 'function') {
+        inst.on('firstFrame', pushNow);
+        inst.on('play', pushNow);
+        inst.on('buffer', pushNow);
+        inst.on('idle', pushNow);
+      }
+    } catch (e) {}
   }
   function wrapJw(jw) {
     if (typeof jw !== 'function' || jw.__chimto || typeof Proxy !== 'function') return jw;
@@ -77,20 +116,50 @@
         var api = Reflect.apply(target, self, args);
         if (api && typeof api.setup === 'function' && !api.__chimtoSetup) {
           var setup = api.setup;
-          api.setup = function (cfg) { return setup.call(this, patchSetup(cfg)); };
+          api.setup = function (cfg) {
+            var res = setup.call(this, patchSetup(cfg));
+            bindJwEvents(res || this || api);
+            return res;
+          };
           api.__chimtoSetup = 1;
         }
         return api;
       }
     });
   }
-  if (!window.jwplayer) {
+  if (window.jwplayer) {
+    try { window.jwplayer = wrapJw(window.jwplayer); } catch (e) {}
+  } else {
     try {
       var jwReal;
       Object.defineProperty(window, 'jwplayer', {
         configurable: true, enumerable: true,
         get: function () { return jwReal; },
         set: function (v) { jwReal = wrapJw(v); }
+      });
+    } catch (e) {}
+  }
+  function wrapHls(HlsCtor) {
+    if (typeof HlsCtor !== 'function' || HlsCtor.__chimto || typeof Proxy !== 'function') return HlsCtor;
+    HlsCtor.__chimto = 1;
+    return new Proxy(HlsCtor, {
+      construct: function (target, args, newTarget) {
+        var inst = Reflect.construct(target, args, newTarget);
+        try { bigBuffer(inst); } catch (e) {}
+        if (START > 0) try { startAt(inst); } catch (e) {}
+        return inst;
+      }
+    });
+  }
+  if (window.Hls) {
+    try { window.Hls = wrapHls(window.Hls); } catch (e) {}
+  } else {
+    try {
+      var hlsReal;
+      Object.defineProperty(window, 'Hls', {
+        configurable: true, enumerable: true,
+        get: function () { return hlsReal; },
+        set: function (v) { hlsReal = wrapHls(v); }
       });
     } catch (e) {}
   }
@@ -111,9 +180,33 @@
     try { var p = window.jwplayer && window.jwplayer(); if (p && p.skipAd) p.skipAd(); } catch (e) {}
   }
 
+  function notifyNative(msg) {
+    if (window.__chimtoNative && window.__chimtoNative.onState) {
+      try {
+        window.__chimtoNative.onState(
+          window.__chimtoLoad || 0,
+          JSON.stringify(msg),
+          window.__chimtoSubNote ? String(window.__chimtoSubNote) : ''
+        );
+      } catch (e) {}
+    }
+  }
   function up(msg) {
-    if (isTop) { window.__chimtoState = msg; return; }
+    if (isTop) {
+      window.__chimtoState = msg;
+      notifyNative(msg);
+      return;
+    }
     try { window.parent.postMessage(msg, '*'); } catch (e) {}
+  }
+  var pushTimer = 0;
+  function pushNow() {
+    if (pushTimer) return;
+    pushTimer = setTimeout(function () {
+      pushTimer = 0;
+      var s = state();
+      if (s) up(s);
+    }, 16);
   }
   function down(msg) {
     var fs = document.getElementsByTagName('iframe');
@@ -260,9 +353,70 @@
     if (still >= 4 && buffered(v, v.currentTime + 0.5)) { v.currentTime = v.currentTime + 0.5; still = 0; }
   }
 
+  var rampTimer = 0, smoothSec = 0;
+  function rampBuffers() {
+    var v = video();
+    if (!v || v.paused || v.ended || v.readyState < 3) return;
+    var is4k = (v.videoHeight || 0) >= 1440 || (v.videoWidth || 0) >= 3200;
+    var target = is4k ? BUFFER_4K : BUFFER_HD;
+    for (var i = 0; i < hlsList.length; i++) {
+      var c = hlsList[i] && hlsList[i].config;
+      if (c && c.maxBufferLength !== target) {
+        c.maxBufferLength = target;
+        window.__chimtoBuffer = target;
+      }
+    }
+  }
+  function scheduleRamp() {
+    if (rampTimer) clearTimeout(rampTimer);
+    rampTimer = setTimeout(function () {
+      rampTimer = 0;
+      rampBuffers();
+    }, 4000);
+  }
+  function cancelRamp() {
+    smoothSec = 0;
+    if (rampTimer) { clearTimeout(rampTimer); rampTimer = 0; }
+  }
+
+  ['loadedmetadata', 'loadeddata', 'canplay'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      var t = e && e.target;
+      if (!t || t.tagName !== 'VIDEO') return;
+      if (!userActed && !adPlaying()) {
+        var v = video();
+        if (v && v.paused && !v.ended) play(v);
+      }
+      pushNow();
+    }, true);
+  });
+  ['playing', 'waiting', 'pause', 'ended', 'error'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) {
+      var t = e && e.target;
+      if (!t || t.tagName !== 'VIDEO') return;
+      if (ev === 'playing') {
+        applyView(video());
+        scheduleRamp();
+      } else {
+        cancelRamp();
+      }
+      pushNow();
+    }, true);
+  });
+
   setInterval(function () {
-    if (adPlaying()) skipAd(); else { unstick(video()); applyView(video()); }
-    if (!sessionSet && video()) session();
+    var v = video();
+    if (adPlaying()) { skipAd(); smoothSec = 0; }
+    else {
+      unstick(v);
+      applyView(v);
+      if (v && !v.paused && !v.ended && v.readyState >= 3) {
+        if (++smoothSec >= 4) rampBuffers();
+      } else {
+        smoothSec = 0;
+      }
+    }
+    if (!sessionSet && v) session();
     // NguonC tự hỏi "Tiếp tục xem?" và chờ bấm (remote không bấm được trong iframe): app đã tự nhớ chỗ xem dở
     // và tua tới đó khi phim chạy → chọn "Xem lại từ đầu"
     var restart = !restarted && document.querySelector('.stream-resume #restartBtn');
@@ -275,6 +429,13 @@
   var auto = setInterval(function () {
     var v = video();
     if (userActed || ++tries > 90 || (v && v.currentTime > 0.5 && !v.paused)) { clearInterval(auto); return; }
+    if (adPlaying()) return;
     if (v && v.readyState > 0 && v.paused && !v.ended) play(v);
+    else {
+      try {
+        var jw = window.jwplayer && window.jwplayer();
+        if (jw && jw.getState && jw.getState() === 'idle') jw.play(true);
+      } catch (e) {}
+    }
   }, 1000);
 })();

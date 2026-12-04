@@ -14,8 +14,19 @@
 <script>
   window.__chimtoState = null;
   window.addEventListener('message', function (e) {
-    var m = e.data;
-    if (m && m.chimto === 'state') window.__chimtoState = m;
+    var d = e.data;
+    if (d && d.chimto === 'state') {
+      window.__chimtoState = d;
+      if (window.__chimtoNative && window.__chimtoNative.onState) {
+        try {
+          window.__chimtoNative.onState(
+            window.__chimtoLoad || 0,
+            JSON.stringify(d),
+            window.__chimtoSubNote ? String(window.__chimtoSubNote) : ''
+          );
+        } catch (err) {}
+      }
+    }
   });
   function chimtoCmd(c, a) {
     document.getElementById('f').contentWindow.postMessage({ chimto: 'cmd', cmd: c, arg: a }, '*');

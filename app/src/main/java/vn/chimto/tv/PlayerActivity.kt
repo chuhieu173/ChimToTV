@@ -34,6 +34,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -57,13 +58,19 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.lang.ref.WeakReference
+import java.util.concurrent.Callable
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -411,6 +418,41 @@ class PlayerActivity : BaseActivity() {
     private var suggestion: Server? = null
     private var suggestionUntil = 0L
 
+    @Volatile private var pushedLoadId = -1
+    @Volatile private var pushedStateJson: String? = null
+    @Volatile private var pushedSubNote: String? = null
+    private val pushQueued = AtomicBoolean(false)
+    private val flushPushedState = Runnable {
+        pushQueued.set(false)
+        if (isFinishing || isDestroyed || nativeMode) return@Runnable
+        val id = pushedLoadId
+        if (id != pageLoad) return@Runnable
+        val rawJson = pushedStateJson
+        val note = pushedSubNote
+        val obj = rawJson?.takeIf { it.isNotEmpty() && it != "null" }?.let {
+            try {
+                JSONObject(it)
+            } catch (_: Exception) {
+                null
+            }
+        }
+        processWebStateJson(obj, note, fromPush = true)
+    }
+
+    @androidx.annotation.Keep
+    private inner class ChimToBridge {
+        @androidx.annotation.Keep
+        @JavascriptInterface
+        fun onState(loadId: Int, stateJson: String?, subNote: String?) {
+            pushedLoadId = loadId
+            pushedStateJson = stateJson
+            pushedSubNote = subNote
+            if (pushQueued.compareAndSet(false, true)) {
+                mainHandler.post(flushPushedState)
+            }
+        }
+    }
+
     private val poll = object : Runnable {
         override fun run() {
             if (nativeMode) pollNative() else webView?.evaluateJavascript("[window.__chimtoLoad||0,window.__chimtoState||null,window.__chimtoSubNote||null]") { onState(it) }
@@ -503,9 +545,21 @@ class PlayerActivity : BaseActivity() {
             start(cached, epUrl)
         } else {
             showLoading("Đang tải thông tin phim…")
+            val canPreSrc = !(intent.getBooleanExtra("continue", false) && Prefs.finished(epUrl))
+            val preSrc: Future<EpisodeSource?>? = if (canPreSrc) {
+                AppPools.net.submit(Callable {
+                    runCatching {
+                        PlayPrefetch.takeSource(epUrl)
+                            ?: if (!WebFetch.needs(epUrl)) Site.source(epUrl) else null
+                    }.getOrNull()
+                })
+            } else {
+                null
+            }
             playBackground({ Site.detail(film) }) { r ->
                 if (t != loadToken) return@playBackground
-                r.onSuccess { start(it, epUrl) }.onFailure { showError("Không tải được phim.\n${it.friendly()}") }
+                r.onSuccess { start(it, epUrl, preSrc, epUrl) }
+                    .onFailure { showError("Không tải được phim.\n${it.friendly()}") }
             }
         }
     }
@@ -529,7 +583,12 @@ class PlayerActivity : BaseActivity() {
         load(film, epUrl)
     }
 
-    private fun start(d: FilmDetail, epUrl: String) {
+    private fun start(
+        d: FilmDetail,
+        epUrl: String,
+        preSrc: Future<EpisodeSource?>? = null,
+        preEpUrl: String? = null,
+    ) {
         detail = d
         // Phim đang theo dõi: đã vào xem thì không còn là "tập mới"
         d.latestEpisode?.let { Prefs.updateFollow(d.url, d.episodeCount, it.title, seen = true) }
@@ -538,7 +597,7 @@ class PlayerActivity : BaseActivity() {
         buildGroupButtons(d)
         val i = g.episodes.indexOfFirst { it.url == epUrl }.coerceAtLeast(0)
         val next = intent.getBooleanExtra("continue", false) && Prefs.finished(epUrl) && i + 1 < g.episodes.size
-        openEpisode(if (next) i + 1 else i)
+        openEpisode(if (next) i + 1 else i, preSrc = if (next) null else preSrc, preEpUrl = preEpUrl)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -558,6 +617,7 @@ class PlayerActivity : BaseActivity() {
         Privacy.apply(web)
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        web.addJavascriptInterface(ChimToBridge(), "__chimtoNative")
 
         web.webViewClient = object : WebViewClient() {
             // Chặn mọi điều hướng cả trang do trang tự gây ra (quảng cáo); app tự nạp trang bằng code.
@@ -646,6 +706,7 @@ class PlayerActivity : BaseActivity() {
         cookies.getCookie(url)?.let { headers["Cookie"] = it }
 
         val c = Http.open(url, headers)
+        var ok = false
         try {
             for ((k, values) in c.headerFields) {
                 if (k != null && k.equals("Set-Cookie", true)) values.forEach { cookies.setCookie(url, it) }
@@ -660,7 +721,7 @@ class PlayerActivity : BaseActivity() {
             val charset = Http.charsetOf(type)
             val bytes = (if (code >= 400) c.errorStream else c.inputStream)?.use { it.readBytes() } ?: ByteArray(0)
             val isHtml = mime.contains("html")
-            val body = if (isHtml) injectAgent(bytes.toString(charset)).toByteArray(Charsets.UTF_8) else bytes
+            val body = if (isHtml) injectAgent(bytes.toString(charset), url).toByteArray(Charsets.UTF_8) else bytes
 
             val outHeaders = HashMap<String, String>()
             for ((k, v) in c.headerFields) {
@@ -669,11 +730,13 @@ class PlayerActivity : BaseActivity() {
             }
             val status = if (code in 100..299 || code in 400..599) code else 200
             val reason = c.responseMessage?.takeIf { it.isNotBlank() } ?: "OK"
-            return WebResourceResponse(
+            val res = WebResourceResponse(
                 mime, if (isHtml) "utf-8" else charset.name(), status, reason, outHeaders, ByteArrayInputStream(body),
             )
+            ok = true
+            return res
         } finally {
-            c.disconnect()
+            if (!ok) c.disconnect()
         }
     }
 
@@ -684,13 +747,19 @@ class PlayerActivity : BaseActivity() {
         val mime = type.substringBefore(';').trim().ifEmpty { "text/html" }
         val isHtml = mime.contains("html")
         val charset = Http.charsetOf(type)
-        val body = if (isHtml) injectAgent(r.data.toString(charset)).toByteArray(Charsets.UTF_8) else r.data
+        val body = if (isHtml) injectAgent(r.data.toString(charset), url).toByteArray(Charsets.UTF_8) else r.data
         val status = if (r.code in 100..299 || r.code in 400..599) r.code else 200
         return WebResourceResponse(mime, if (isHtml) "utf-8" else charset.name(), status, "OK", emptyMap(), ByteArrayInputStream(body))
     }
 
-    private fun injectAgent(html: String): String {
-        val tag = "<script>window.__chimtoStart=$startHint;\n$agentJs</script>"
+    private fun injectAgent(html: String, url: String = ""): String {
+        val preconnect = if (url.contains("streamfree", ignoreCase = true)) {
+            "<link rel=\"preconnect\" href=\"https://p16-ad-sg.ibyteimg.com\" crossorigin>" +
+                "<link rel=\"preconnect\" href=\"https://photos.donghuavip16.com\" crossorigin>"
+        } else {
+            ""
+        }
+        val tag = "$preconnect<script>window.__chimtoStart=$startHint;\n$agentJs</script>"
         val at = (Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html)
             ?: Regex("<html(\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html))
             ?.range?.last?.plus(1) ?: 0
@@ -706,10 +775,23 @@ class PlayerActivity : BaseActivity() {
         if (BuildConfig.DEBUG) Log.d("ChimToOpen", "$step ${System.currentTimeMillis() - openAt} ms")
     }
 
-    private fun openEpisode(i: Int) {
+    private data class InitialOpen(
+        val src: EpisodeSource,
+        val blocked: Boolean,
+        val servers: List<Server>,
+        val usual: Server?,
+        val pick: Server?,
+        val firstVideo: Result<Video>?,
+    )
+
+    private fun openEpisode(
+        i: Int,
+        preSrc: Future<EpisodeSource?>? = null,
+        preEpUrl: String? = null,
+    ) {
         // Người đang xem đã hết giờ xem (WatchLimit): chưa mở tập, hỏi mã phụ huynh trước
         WatchLimit.block()?.let { b ->
-            showLimit(b) { openEpisode(i) }
+            showLimit(b) { openEpisode(i, preSrc, preEpUrl) }
             return
         }
         openAt = System.currentTimeMillis()
@@ -734,40 +816,104 @@ class PlayerActivity : BaseActivity() {
         if (!Prefs.privateMode) group?.name?.let(PlayStats::lang)?.let(Prefs::recordWatchLang)
         showLoading("Đang mở ${ep.title}…")
         val g = group
-        // Trang tập + server dự phòng KKPhim / NguonC: dùng bản tải sẵn từ màn chi tiết nếu có; không thì tải nhanh
-        // (không bắt chờ nguồn dự phòng khi người xem dùng server của trang — nguồn dự phòng về sau tự gắn vào menu ▼)
+        val cleanEpPath = ep.url.substringBefore('?')
+        val directStream = cleanEpPath.endsWith(".m3u8", ignoreCase = true) || cleanEpPath.endsWith(".mp4", ignoreCase = true)
+        val needsWebLikely = NguonC.isSite(ep.url) || Dexter.isSite(ep.url) || (!ApiSite.isKnown(ep.url) && !directStream)
+        if (needsWebLikely && webView == null) {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed && !nativeMode && t == token) ensureWebView()
+            }
+        } else if (!needsWebLikely && exo == null) {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed && t == token) ensureExo()
+            }
+        }
+        // Trang tập + server dự phòng KKPhim / NguonC + link trình phát đầu tiên: giải quyết liền một mạch ở luồng nền
+        // (khỏi vòng về mainHandler rồi gọi stopVideo() lần 2).
         playBackground({
-            PlayPrefetch.takeSource(ep.url) ?: KkPhim.sourceFast(
-                d, g, ep,
-                waitForBackups = PlayPrefetch.shouldWaitForBackups(ep.url),
-            ) { late ->
+            val lateHook: (List<Pair<Server, Video>>) -> Unit = { late ->
                 mainHandler.post { appendBackups(ep.url, late) }
+            }
+            val pre = if (preSrc != null && preEpUrl == ep.url) {
+                runCatching { preSrc.get(6_000, TimeUnit.MILLISECONDS) }.getOrNull()
+            } else {
+                null
+            }
+            val src = if (pre != null) {
+                val backups = listOfNotNull(
+                    if (KkPhim.appliesTo(d.url)) ({ KkPhim.servers(d, g, ep) }) else null,
+                    if (NguonC.appliesTo(d.url)) ({ NguonC.servers(d, g, ep) }) else null,
+                )
+                if (backups.isNotEmpty() && pre.servers.none { KkPhim.isBackup(it.type) }) {
+                    KkPhim.combineFast(
+                        ep.url,
+                        site = { pre },
+                        backups = backups,
+                        waitForBackups = PlayPrefetch.shouldWaitForBackups(ep.url),
+                        onLateBackups = lateHook,
+                    )
+                } else {
+                    pre
+                }
+            } else {
+                PlayPrefetch.takeSource(ep.url) ?: KkPhim.sourceFast(
+                    d, g, ep,
+                    waitForBackups = PlayPrefetch.shouldWaitForBackups(ep.url),
+                    onLateBackups = lateHook,
+                )
+            }
+            val blocked = WebFetch.needs(src.epUrl)
+            val servers = if (blocked) src.servers.filter { it.type != PAGE_SERVER } else src.servers
+            if (src.pageOnly || servers.isEmpty()) {
+                InitialOpen(src, blocked, servers, null, null, null)
+            } else {
+                val host = Site.hostOf(src.epUrl)
+                val stats = AppProxy.statsHost(host)
+                val usual = servers.firstOrNull { it.type == Prefs.serverType(host) } ?: servers.firstOrNull()
+                val pick = PlayStats.choose(stats, servers, usual)
+                val firstVideo = if (pick != null && pick.type != PAGE_SERVER) {
+                    runCatching { PlayPrefetch.takeVideo(src.epUrl, pick.type) ?: Site.video(src, pick) }
+                } else {
+                    null
+                }
+                InitialOpen(src, blocked, servers, usual, pick, firstVideo)
             }
         }) { r ->
             trace("trang tập")
             if (t != token) return@playBackground
-            r.onSuccess { src ->
+            r.onSuccess { init ->
+                val src = init.src
                 source = src
                 buildServerButtons(src)
-                // Trang bật chống bot chặn WebView (đọc qua Gecko — WebFetch): «Trình phát của trang» không mở được trong
-                // trình phát → chọn server khác (KKPhim / NguonC dự phòng)
-                val blocked = WebFetch.needs(src.epUrl)
-                val servers = if (blocked) src.servers.filter { it.type != PAGE_SERVER } else src.servers
-                if (src.pageOnly || servers.isEmpty()) {
-                    if (blocked) notice.show("Trang ${Site.hostOf(src.epUrl)} chặn trình phát trong app — trang tập có thể không mở được.", 8000)
-                    playPage(src)
+                if (src.pageOnly || init.servers.isEmpty()) {
+                    if (init.blocked) notice.show("Trang ${Site.hostOf(src.epUrl)} chặn trình phát trong app — trang tập có thể không mở được.", 8000)
+                    playPage(src, alreadyStopped = true)
                 } else {
                     val host = Site.hostOf(src.epUrl)
                     val stats = AppProxy.statsHost(host)
-                    val usual = servers.firstOrNull { it.type == Prefs.serverType(host) } ?: servers.firstOrNull()
-                    val pick = PlayStats.choose(stats, servers, usual)
-                    if (blocked && Prefs.serverType(host) == PAGE_SERVER) {
+                    val usual = init.usual
+                    val pick = init.pick
+                    if (init.blocked && Prefs.serverType(host) == PAGE_SERVER) {
                         notice.show("Trang $host chặn trình phát trong app — mở ${pick?.label} (▼ để đổi server).", 6000)
                     } else if (usual != null && pick != usual) {
                         val why = PlayStats.score(stats, usual.type).label ?: "hay giật"
                         notice.show("${usual.label} $why gần đây — mở ${pick?.label} (▼ để đổi server).", 6000)
                     }
-                    playServer(pick)
+                    server = pick
+                    for (j in 0 until serverRow.childCount) serverRow.getChildAt(j).let { it.isActivated = it.tag == pick?.type }
+                    if (pick?.type == PAGE_SERVER) {
+                        playPage(src, alreadyStopped = true)
+                    } else if (init.firstVideo != null) {
+                        trace("link trình phát")
+                        init.firstVideo.onSuccess { v ->
+                            playResolvedVideo(src, pick, v, t)
+                        }.onFailure {
+                            showError("${it.friendly()}\nNhấn ▼ để chọn server khác.")
+                            showPanel()
+                        }
+                    } else {
+                        playServer(pick)
+                    }
                 }
             }.onFailure { showError("Không mở được ${ep.title}.\n${it.friendly()}") }
         }
@@ -788,8 +934,8 @@ class PlayerActivity : BaseActivity() {
     }
 
     /** Mở thẳng trang tập: trang tự nạp trình phát, injectPageScripts() phóng nó ra toàn màn hình. */
-    private fun playPage(src: EpisodeSource) {
-        stopVideo()
+    private fun playPage(src: EpisodeSource, alreadyStopped: Boolean = false) {
+        if (!alreadyStopped) stopVideo()
         pageMode = true
         loadStartedAt = System.currentTimeMillis()
         session = PlaySession(AppProxy.statsHost(Site.hostOf(src.epUrl)), "page", loadStartedAt)
@@ -821,19 +967,7 @@ class PlayerActivity : BaseActivity() {
             trace("link trình phát")
             if (t != token) return@playBackground
             r.onSuccess { v ->
-                val url = v.url
-                loadStartedAt = System.currentTimeMillis()
-                session = PlaySession(AppProxy.statsHost(Site.hostOf(src.epUrl)), s?.type ?: "embed", loadStartedAt)
-                val m3u8 = Uri.parse(url).path.orEmpty().endsWith(".m3u8")
-                if (v.file || v.hls || m3u8) {
-                    if (v.subs.isEmpty() && v.subsLater == null && v.subtitle == null) playNative(src, v, m3u8)
-                    else loadHlsInWebView(src, v, t)
-                } else {
-                    embedUrl = url
-                    startHint = startFor()
-                    webBlank = false
-                    ensureWebView().loadDataWithBaseURL(src.epUrl, marked(wrapperHtml.replace("{{SRC}}", htmlAttr(url))), "text/html", "utf-8", null)
-                }
+                playResolvedVideo(src, s, v, t)
             }.onFailure {
                 showError("${it.friendly()}\nNhấn ▼ để chọn server khác.")
                 showPanel()
@@ -841,9 +975,25 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
+    private fun playResolvedVideo(src: EpisodeSource, s: Server?, v: Video, t: Int) {
+        val url = v.url
+        loadStartedAt = System.currentTimeMillis()
+        session = PlaySession(AppProxy.statsHost(Site.hostOf(src.epUrl)), s?.type ?: "embed", loadStartedAt)
+        val m3u8 = Uri.parse(url).path.orEmpty().endsWith(".m3u8", ignoreCase = true)
+        if (v.file || v.hls || m3u8) {
+            if (v.subs.isEmpty() && v.subsLater == null && v.subtitle == null) playNative(src, v, m3u8)
+            else loadHlsInWebView(src, v, t)
+        } else {
+            embedUrl = url
+            startHint = startFor()
+            webBlank = false
+            ensureWebView().loadDataWithBaseURL(src.epUrl, marked(wrapperHtml.replace("{{SRC}}", htmlAttr(url))), "text/html", "utf-8", null)
+        }
+    }
+
     private fun loadHlsInWebView(src: EpisodeSource, v: Video, t: Int) {
         val url = v.url
-        val m3u8 = Uri.parse(url).path.orEmpty().endsWith(".m3u8")
+        val m3u8 = Uri.parse(url).path.orEmpty().endsWith(".m3u8", ignoreCase = true)
         hlsUrl = url
         startHint = startFor()
         val listed = v.subs.isNotEmpty() || v.subsLater != null
@@ -863,7 +1013,17 @@ class PlayerActivity : BaseActivity() {
     }
 
     private fun ensureExo(): ExoPlayer = exo ?: ExoPlayer.Builder(this, DefaultRenderersFactory(this).setEnableDecoderFallback(true))
-        .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 60_000, 1_000, 2_000).build())
+        .setLoadControl(
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 60_000, 250, 1_200)
+                .setBackBuffer(30_000, false)
+                .build(),
+        )
+        .setBandwidthMeter(
+            DefaultBandwidthMeter.Builder(this)
+                .setInitialBitrateEstimate(if (Prefs.videoQuality >= 2160) 22_000_000L else 8_000_000L)
+                .build(),
+        )
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         .build().also { p ->
             exo = p
@@ -910,8 +1070,13 @@ class PlayerActivity : BaseActivity() {
         val item = MediaItem.Builder().setUri(v.url).apply {
             if (v.hls || m3u8) setMimeType(MimeTypes.APPLICATION_M3U8)
         }.build()
-        val factory = DefaultMediaSourceFactory(FilmDataSource.Factory(headers))
-        p.setMediaSource(factory.createMediaSource(item), if (startHint > 0) startHint * 1000L else C.TIME_UNSET)
+        val dsFactory = FilmDataSource.Factory(headers)
+        val mediaSource = if (v.hls || m3u8) {
+            HlsMediaSource.Factory(dsFactory).setAllowChunklessPreparation(true).createMediaSource(item)
+        } else {
+            DefaultMediaSourceFactory(dsFactory).createMediaSource(item)
+        }
+        p.setMediaSource(mediaSource, if (startHint > 0) startHint * 1000L else C.TIME_UNSET)
         p.playWhenReady = !stopped || mini || inPip
         p.prepare()
     }
@@ -959,7 +1124,11 @@ class PlayerActivity : BaseActivity() {
         endedHandled = false
         hintShown = false
         seekTarget = null
+        pushedLoadId = -1
+        pushedStateJson = null
+        pushedSubNote = null
         mainHandler.removeCallbacks(flushSeek)
+        mainHandler.removeCallbacks(flushPushedState)
         pageLoad++
         if (!webBlank) {
             webBlank = true
@@ -1182,7 +1351,7 @@ class PlayerActivity : BaseActivity() {
                 webView?.evaluateJavascript("window.__chimtoSubs&&__chimtoSubs(${subsJson(subs)},$subIdx)", null)
                 subs.getOrNull(subIdx)?.let { notice.show("Đã có phụ đề ${it.label.replaceFirstChar { c -> c.lowercase() }} — ▼ để chọn bản khác hoặc chỉnh chữ sớm / muộn.", 5000) }
             }
-        }, 4000)
+        }, if (tries == 0) 1_200L else 4_000L)
     }
 
     /** Các bản của luồng HLS đang phát (chiều cao, cao → thấp) — đọc từ hls.html khi mở bảng ▼. */
@@ -1317,11 +1486,17 @@ class PlayerActivity : BaseActivity() {
         } catch (e: Exception) {
             null
         }
-        val json = arr?.optJSONObject(1)?.toString()
-        arr?.opt(2)?.let { if (it is String) subNote(it) }
+        val stateObj = arr?.optJSONObject(1)
+        val note = (arr?.opt(2) as? String)?.takeIf { it.isNotEmpty() }
+        processWebStateJson(stateObj, note, fromPush = false)
+    }
+
+    private fun processWebStateJson(o: JSONObject?, subNoteRaw: String?, fromPush: Boolean) {
+        if (nativeMode) return
+        if (!subNoteRaw.isNullOrEmpty()) subNote(subNoteRaw)
         // Mở 25 giây mà video chưa chạy (chưa nạp, hoặc nạp rồi mà đứng yên). Không tính lúc trình phát chạy quảng
         // cáo (đếm lại từ khi hết quảng cáo), không đè lên thông báo lỗi server đang hiện.
-        val inAd = json?.contains("\"ad\":true") == true
+        val inAd = o?.optBoolean("ad") == true
         if (inAd) lastAdAt = System.currentTimeMillis()
         val waited = System.currentTimeMillis() - maxOf(loadStartedAt, lastAdAt)
         if (!started && !errShown && !hintShown && !inAd && (embedUrl != null || hlsUrl != null || pageMode) && waited > 25_000) {
@@ -1330,12 +1505,7 @@ class PlayerActivity : BaseActivity() {
             val other = if (source?.pageOnly != false) "▼ → Tải lại / Mở trang Web" else "▼ để đổi server"
             notice.show("Video chưa chạy? Nhấn OK để thử phát, hoặc $other." + AppProxy.videoNote(), 10_000)
         }
-        if (json == null || json == "null") return
-        val o = try {
-            JSONObject(json)
-        } catch (e: Exception) {
-            return
-        }
+        if (o == null) return
         if (inAd) {
             // Trình phát đang chạy quảng cáo (agent tự bỏ qua khi được phép) — chưa phải phim
             session?.ad()
@@ -1347,6 +1517,7 @@ class PlayerActivity : BaseActivity() {
             o.optBoolean("ended"), o.optBoolean("waiting"), o.optBoolean("ready"),
             o.optInt("df"), o.optInt("tf"), o.optInt("vw"), o.optInt("vh"),
         )
+        if (fromPush && s.ready && state?.ready != true && !started) trace("trình phát báo state đầu")
         handlePlayState(s, o.optString("err"))
     }
 
@@ -2357,6 +2528,7 @@ class PlayerActivity : BaseActivity() {
         WatchLimit.flush()
         mainHandler.removeCallbacks(poll)
         mainHandler.removeCallbacks(flushSeek)
+        mainHandler.removeCallbacks(flushPushedState)
         mainHandler.removeCallbacks(pipClosedCheck)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)
         if (currentRef?.get() === this) currentRef = null

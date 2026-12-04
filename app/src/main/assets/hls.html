@@ -20,7 +20,7 @@
 // Lỗi hẳn (vd server chết, không tải được video) thì đặt window.__chimtoErr để app báo và gợi ý đổi server.
 (function () {
   // CAP: chọn bản không lớn hơn màn hình (dexter.pw có 4K / 1080p / 720p — TV box 720p yếu giải mã 1080p rớt khung hình)
-  var SRC = {{SRC}}, SUB = {{SUB}}, SUBS = {{SUBS}}, SUBI = {{SUBI}}, SUBD = {{SUBD}}, FILE = {{FILE}}, CAP = {{CAP}}, START = {{START}}, BUFFER = 120;
+  var SRC = {{SRC}}, SUB = {{SUB}}, SUBS = {{SUBS}}, SUBI = {{SUBI}}, SUBD = {{SUBD}}, FILE = {{FILE}}, CAP = {{CAP}}, START = {{START}}, BUFFER = 22;
   var v = document.getElementById('v');
   window.__chimtoBuffer = BUFFER;
 
@@ -127,7 +127,12 @@
   window.__chimtoSubDelay = function (d) { delay = d || 0; show(); return delay; };
   window.__chimtoSubs = function (list, i) { subs = list || []; pick(i, !manual); return cur; };
   window.__chimtoSubNow = function () { return cur; };
-  if (subs.length) pick(SUBS ? SUBI : 0, true);
+  var subsStarted = false;
+  function startSubs() {
+    if (subsStarted || !subs.length) return;
+    subsStarted = true;
+    pick(SUBS ? SUBI : 0, true);
+  }
 
   // KKPhim chèn quảng cáo cờ bạc ~30 s giữa phim: một khối DISCONTINUITY mà mọi đoạn đều có dạng
   // /vN/<32 ký tự hex>/segment_NNNN.ts (đoạn phim tên ngẫu nhiên nằm cạnh index.m3u8) → bỏ cả khối.
@@ -171,6 +176,7 @@
     });
     v.addEventListener('error', function () { window.__chimtoErr = 'media-error-' + (v.error ? v.error.code : 0); });
     var p0 = v.play(); if (p0 && p0.catch) p0.catch(function () {});
+    setTimeout(startSubs, 0);
     return;
   }
   var Base = Hls.DefaultConfig.loader;
@@ -221,11 +227,14 @@
   // START > 0: app báo trước chỗ bắt đầu (xem tiếp / hết nhạc mở đầu) → tải thẳng đoạn ở đó
   // startFragPrefetch + testBandwidth: false + ghi nhớ băng thông lần xem trước → có hình nhanh hơn ở lần mở tập
   // Bản hls.js đầy đủ (dexter.pw): phụ đề do trang này tự gắn (ở trên) — tắt phần phụ đề / chữ nhúng của hls.js
+  var WANT_H = window.__chimtoWantH || 0;
+  var defaultBw = WANT_H >= 2160 ? 25000000 : (WANT_H >= 1080 ? 8000000 : 2500000);
   var savedBw = 0;
   try { savedBw = parseFloat(localStorage.getItem('chimto_bw') || '0') || 0; } catch (e) {}
+  var initBw = WANT_H > 0 ? Math.max(savedBw, defaultBw) : (savedBw >= 500000 ? savedBw : defaultBw);
   var hls = new Hls({ pLoader: AdFreeLoader, fLoader: FragLoader, maxBufferLength: BUFFER, maxMaxBufferLength: 600, backBufferLength: 30,
     manifestLoadPolicy: load(Infinity), playlistLoadPolicy: load(10000), startPosition: START > 0 ? START : -1,
-    startFragPrefetch: true, testBandwidth: false, abrEwmaDefaultEstimate: savedBw >= 500000 ? savedBw : 1500000,
+    startFragPrefetch: true, testBandwidth: false, abrEwmaDefaultEstimate: initBw,
     enableWebVTT: false, enableIMSC1: false, enableCEA708Captions: false, subtitleDisplay: false,
     capLevelToPlayerSize: CAP, capLevelOnFPSDrop: CAP });
   var bwSavedAt = 0;
@@ -288,6 +297,7 @@
   hls.on(Hls.Events.MANIFEST_PARSED, function () {
     applyQuality();
     var p = v.play(); if (p && p.catch) p.catch(function () {});
+    setTimeout(startSubs, 0);
   });
   hls.loadSource(SRC);
   hls.attachMedia(v);
