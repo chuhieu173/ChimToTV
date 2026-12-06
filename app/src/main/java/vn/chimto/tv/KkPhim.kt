@@ -87,25 +87,30 @@ object KkPhim {
         onLateBackups: (List<Pair<Server, Video>>) -> Unit = {},
     ): EpisodeSource {
         if (waitForBackups) return combineAll(epUrl, site, backups, waitMs, failWaitMs)
+        // Khi người xem dùng server của chính trang (waitForBackups = false): ưu tiên chạy trang tập trước, KHÔNG bắn
+        // ngay KKPhim / NguonC cạnh tranh luồng mạng & phân tích JSON hàng trăm KB lúc trình phát 4K đang khởi động.
+        val src = runCatching(site)
+        src.onSuccess { s ->
+            if (backups.isNotEmpty() && !s.next) {
+                AppPools.maint.schedule({
+                    AppPools.prefetch.execute {
+                        val start = System.currentTimeMillis()
+                        val tasks = backups.map { b -> FutureTask { runCatching(b).getOrDefault(emptyList()) } }
+                        tasks.forEach { t -> AppPools.prefetch.execute(t) }
+                        val deadline = start + waitMs.coerceAtLeast(8_000)
+                        val late = tasks.flatMap { t ->
+                            runCatching { t.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), TimeUnit.MILLISECONDS) }
+                                .getOrDefault(emptyList())
+                        }
+                        if (late.isNotEmpty()) onLateBackups(late)
+                    }
+                }, 800, TimeUnit.MILLISECONDS)
+            }
+            return s
+        }
         val start = System.currentTimeMillis()
         val tasks = backups.map { b -> FutureTask { runCatching(b).getOrDefault(emptyList()) } }
         tasks.forEach { t -> AppPools.net.execute(t) }
-        val src = runCatching(site)
-        src.onSuccess { s ->
-            val ready = tasks.filter { it.isDone }.flatMap { runCatching { it.get() }.getOrDefault(emptyList()) }
-            val pending = tasks.filter { !it.isDone }
-            if (pending.isNotEmpty() && !s.next) {
-                AppPools.prefetch.execute {
-                    val deadline = start + waitMs.coerceAtLeast(8_000)
-                    val late = pending.flatMap { t ->
-                        runCatching { t.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), TimeUnit.MILLISECONDS) }
-                            .getOrDefault(emptyList())
-                    }
-                    if (late.isNotEmpty()) onLateBackups(late)
-                }
-            }
-            return attach(s, ready)
-        }
         val deadline = start + failWaitMs
         val extra = tasks.flatMap { t ->
             runCatching { t.get((deadline - System.currentTimeMillis()).coerceAtLeast(1), TimeUnit.MILLISECONDS) }

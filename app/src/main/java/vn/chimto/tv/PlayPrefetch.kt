@@ -47,6 +47,7 @@ object PlayPrefetch {
     )
 
     private const val STREAMFREE_CDN_1 = "p16-ad-sg.ibyteimg.com"
+    private const val STREAMFREE_CDN_1B = "p21-ad-sg.ibyteimg.com"
     private const val STREAMFREE_CDN_2 = "photos.donghuavip16.com"
 
     /** Hook để nhánh HLS (FilmHlsCache) tải sẵn playlist master + variant mà không tạo phụ thuộc trực tiếp lúc tách nhánh. */
@@ -120,9 +121,9 @@ object PlayPrefetch {
     }
 
     /**
-     * Chọn tối đa 3 server ưu tiên để tải sẵn song song:
+     * Chọn tối đa 4 server ưu tiên để tải sẵn song song ở màn Chi tiết:
      * 1) `pick` theo `PlayStats.choose(stats, servers, usual)` như trình phát thật,
-     * 2) server 4K/2160p đầu tiên (ưu tiên cùng bản Vietsub / Thuyết minh với `pick`),
+     * 2) tối đa 2 server 4K/2160p (cả V1 và V2, ưu tiên cùng bản Vietsub / Thuyết minh với `pick` hoặc ngôn ngữ xem gần nhất),
      * 3) server dự phòng đầu tiên (`KkPhim.isBackup`), khử trùng theo `type`, loại trừ `PAGE_SERVER`.
      */
     fun candidateServers(src: EpisodeSource): List<Server> {
@@ -137,19 +138,20 @@ object PlayPrefetch {
         val usual = servers.firstOrNull { it.type == savedType } ?: servers.firstOrNull()
         val pick = runCatching { PlayStats.choose(stats, servers, usual) }.getOrDefault(usual)
 
-        val candidates = ArrayList<Server>(3)
+        val candidates = ArrayList<Server>(4)
         if (pick != null && pick.type != PAGE_SERVER) {
             candidates += pick
         }
 
-        val pickFlavour = pick?.let(::flavourOf)
+        val pickFlavour = pick?.let(::flavourOf) ?: runCatching { Prefs.watchLangs.lastOrNull() }.getOrNull()
         val fourK = servers.filter { it.type != PAGE_SERVER && isFourK(it) }
-        pickBestFlavour(fourK, pickFlavour)?.let { candidates += it }
+        val matched4k = if (pickFlavour != null) fourK.filter { flavourOf(it) == pickFlavour } else emptyList()
+        (if (matched4k.isNotEmpty()) matched4k else fourK).take(2).forEach { candidates += it }
 
         val backups = servers.filter { it.type != PAGE_SERVER && KkPhim.isBackup(it.type) }
         pickBestFlavour(backups, pickFlavour)?.let { candidates += it }
 
-        return candidates.distinctBy { it.type }.take(3)
+        return candidates.distinctBy { it.type }.take(4)
     }
 
     private fun isFourK(s: Server): Boolean =
@@ -252,11 +254,9 @@ object PlayPrefetch {
             }
         }
         if (inFlightEmbed.putIfAbsent(embedUrl, task) == null) {
-            if (Thread.currentThread().name.startsWith("chimto-prefetch-")) {
-                task.run()
-            } else {
-                AppPools.prefetch.execute(task)
-            }
+            // Luôn đẩy sang luồng nền riêng (không chạy đồng bộ bên trong inFlightVideo) để takeVideo() trả ngay embedUrl
+            // cho WebView dựng khung song song trong lúc HTML nhúng đang tải.
+            AppPools.prefetch.execute(task)
         }
     }
 
@@ -350,6 +350,7 @@ object PlayPrefetch {
         if (hosts.size < MAX_EXTERNAL_HOSTS) collect(LINK_HREF_RE)
         if (embedUrl.contains("streamfree", ignoreCase = true)) {
             hosts += STREAMFREE_CDN_1
+            hosts += STREAMFREE_CDN_1B
             hosts += STREAMFREE_CDN_2
         }
         for (h in hosts) {
@@ -379,8 +380,10 @@ object PlayPrefetch {
         }
         if (embedUrl.contains("streamfree", ignoreCase = true)) {
             val sf1 = "https://$STREAMFREE_CDN_1"
+            val sf1b = "https://$STREAMFREE_CDN_1B"
             val sf2 = "https://$STREAMFREE_CDN_2"
             if (sf1.lowercase() !in existing) origins += sf1
+            if (sf1b.lowercase() !in existing) origins += sf1b
             if (sf2.lowercase() !in existing) origins += sf2
         }
         if (origins.isEmpty()) return html

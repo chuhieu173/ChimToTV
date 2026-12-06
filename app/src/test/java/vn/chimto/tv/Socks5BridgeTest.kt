@@ -294,6 +294,8 @@ class Socks5BridgeTest {
         assertTrue(isDirectVideoCdn("tiktokcdn.com"))
         assertTrue(isDirectVideoCdn("p16-ad-site-sign-sg.tiktokcdn.com"))
         assertTrue(isDirectVideoCdn("p16-ad-sg.ibyteimg.com."))
+        assertTrue(isDirectVideoCdn("photos.donghuavip16.com"))
+        assertTrue(isDirectVideoCdn("cdn.donghuavip18.com"))
         assertTrue(isDirectVideoCdn("ssl.p.jwpcdn.com"))
         assertTrue(isDirectVideoCdn("cdnjs.cloudflare.com"))
         assertFalse(isDirectVideoCdn("cloudflare.com"))
@@ -301,6 +303,7 @@ class Socks5BridgeTest {
         assertFalse(isDirectVideoCdn("streamfree.vip"))
         assertFalse(isDirectVideoCdn("faketiktokcdn.com"))
         assertTrue("tiktokcdn.com" in DIRECT_VIDEO_CDN_RULES && "*.tiktokcdn.com" in DIRECT_VIDEO_CDN_RULES)
+        assertTrue("*donghuavip*.com" in DIRECT_VIDEO_CDN_RULES)
 
         // Chỉ cho phép bypass WebView proxy khi KHÔNG bật proxy cho toàn bộ app
         assertTrue(AppProxy.shouldBypassDirectVideoCdn(null))

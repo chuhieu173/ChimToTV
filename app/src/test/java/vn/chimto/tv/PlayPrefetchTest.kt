@@ -102,18 +102,20 @@ class PlayPrefetchTest {
             null,
             false,
         )
-        assertEquals(listOf("tiktik", "vip4k", "kk-vs"), PlayPrefetch.candidateServers(srcVs).map { it.type })
+        assertEquals(listOf("tiktik", "vip4k", "vip4k_v2", "kk-vs"), PlayPrefetch.candidateServers(srcVs).map { it.type })
 
-        // Thuyết minh pick prefers vip4ktm + kk-tm
+        // Thuyết minh pick prefers BOTH vip4ktm (V1) and vip4ktm_v2 (V2) + kk-tm
         val tmServers = listOf(
             Server("THUYẾT MINH 1080 V1", "tiktm"),
             Server("VIETSUB 4K V1", "vip4k"),
-            Server("THUYẾT MINH 4K V1", "vip4ktm"),
+            Server("VIETSUB 4K V2", "vip4k_v2"),
+            Server("Thuyết minh 4k V1", "vip4ktm"),
+            Server("Thuyết minh 4k V2", "vip4ktm_v2"),
             Server("KKPhim Vietsub", "kk-vs"),
             Server("KKPhim Thuyết Minh", "kk-tm"),
         )
         val srcTm = srcVs.copy(servers = tmServers)
-        assertEquals(listOf("tiktm", "vip4ktm", "kk-tm"), PlayPrefetch.candidateServers(srcTm).map { it.type })
+        assertEquals(listOf("tiktm", "vip4ktm", "vip4ktm_v2", "kk-tm"), PlayPrefetch.candidateServers(srcTm).map { it.type })
 
         // Deduplicated when pick is already 4K
         val already4k = listOf(
@@ -176,6 +178,7 @@ class PlayPrefetchTest {
         assertTrue(once.contains("""<head lang="vi"><link rel="preconnect" href="https://ssl.p.jwpcdn.com" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://p16-ad-sg.ibyteimg.com" crossorigin>"""))
+        assertTrue(once.contains("""<link rel="preconnect" href="https://p21-ad-sg.ibyteimg.com" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://photos.donghuavip16.com" crossorigin>"""))
         // Same-origin and ad/tracker hosts are excluded
         assertFalse(once.contains("""href="https://streamfree.vip""""))

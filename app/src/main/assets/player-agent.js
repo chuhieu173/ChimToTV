@@ -8,9 +8,21 @@
   window.__chimtoAgent = 1;
   if (typeof location !== 'undefined' && location && location.hostname && location.hostname.indexOf('streamfree') !== -1) {
     try {
-      if (!localStorage.getItem('__chimtoCdnV2')) {
-        localStorage.clear();
-        localStorage.setItem('__chimtoCdnV2', '1');
+      // Giữ hoặc mồi sẵn jwplayer.ttfbCache (hiệu lực 12h trong app.js của streamfree) để bỏ qua bước bắn XHR
+      // đo tốc độ p21/p16-ad-sg.ibyteimg.com gây nghẽn tối đa 1500 ms trước khi xin playlist /hls/*.m3u8.
+      var rawTtfb = localStorage.getItem('jwplayer.ttfbCache');
+      var okTtfb = false;
+      if (rawTtfb) {
+        var parsedTtfb = JSON.parse(rawTtfb);
+        okTtfb = parsedTtfb && typeof parsedTtfb.url === 'string' &&
+          parsedTtfb.url.indexOf('ibyteimg.com') !== -1 &&
+          (Date.now() - (parsedTtfb.time || 0)) < 39600000;
+      }
+      if (!okTtfb) {
+        localStorage.setItem('jwplayer.ttfbCache', JSON.stringify({
+          url: 'https://p16-ad-sg.ibyteimg.com',
+          time: Date.now()
+        }));
       }
     } catch (e) {}
   }
@@ -42,7 +54,8 @@
     if (!hls || !hls.config || hls.__chimtoBuf) return;
     hls.__chimtoBuf = 1;
     var c = hls.config, max = 600;
-    c.startFragPrefetch = true;
+    // KHÔNG bật startFragPrefetch ở đây: streamfree gắn sẵn data-starttime (vd Mục Thần Ký = 136s); bật startFragPrefetch
+    // khi startPosition còn ở -1 làm hls.js tải nhầm đoạn 0s (~18,5 MB 4K) rồi mới nhảy sang đoạn 136s (~18,5 MB nữa).
     c.maxBufferLength = BUFFER_INIT;
     c.backBufferLength = 30;
     try {
@@ -55,18 +68,26 @@
     window.__chimtoBuffer = c.maxBufferLength;
     hlsList.push(hls);
   }
-  // Chỗ bắt đầu app báo trước (xem tiếp / đã đánh dấu nhạc mở đầu): trình phát tải thẳng đoạn ở chỗ đó, khỏi tải đoạn
-  // đầu tập (mỗi đoạn 10–19 s, CDN chậm có khi mất 6–7 giây) rồi mới tua.
+  // Chỗ bắt đầu app báo trước (xem tiếp / đã đánh dấu nhạc mở đầu) HOẶC data-starttime của chính trang (vd Mục Thần Ký 136s):
+  // khoá ngay startPosition cho hls.js tải thẳng đoạn đó, tuyệt đối không tải thừa đoạn 0s ở đầu tập.
   var START = window.__chimtoStart || 0;
-  // JW tự gọi hls.startLoad(0) (bỏ qua starttime) → lần tải đầu tiên không có vị trí thì bắt đầu ở START
-  function startAt(hls) {
-    if (!hls || hls.__chimtoStart) return;
+  function domStartTime() {
+    try {
+      var el = document.getElementById('hrm-player') || document.querySelector('[data-starttime]');
+      var v = el && el.dataset ? Number(el.dataset.starttime || 0) : 0;
+      return v > 0 ? v : 0;
+    } catch (e) { return 0; }
+  }
+  // JW có thể gọi hls.startLoad(0) hoặc startLoad(-1) trước khi áp starttime → ép lần tải đầu bắt đầu ngay ở targetStart
+  function startAt(hls, targetPos) {
+    var posSec = targetPos > 0 ? targetPos : START;
+    if (!hls || !(posSec > 0) || hls.__chimtoStart) return;
     hls.__chimtoStart = 1;
-    if (hls.config) hls.config.startPosition = START;
+    if (hls.config) hls.config.startPosition = posSec;
     var orig = hls.startLoad, first = true;
     if (typeof orig !== 'function') return;
     hls.startLoad = function (pos) {
-      if (first) { first = false; if (!(pos > 0)) pos = START; }
+      if (first) { first = false; if (!(pos > 0)) pos = posSec; }
       return orig.call(this, pos);
     };
   }
@@ -74,17 +95,25 @@
     if (!cfg || typeof cfg !== 'object') return cfg;
     cfg.autostart = true;
     cfg.preload = 'auto';
+    var pageStart = 0;
+    if (Array.isArray(cfg.playlist) && cfg.playlist[0] && Number(cfg.playlist[0].starttime) > 0) {
+      pageStart = Number(cfg.playlist[0].starttime);
+    } else if (Number(cfg.starttime) > 0) {
+      pageStart = Number(cfg.starttime);
+    } else {
+      pageStart = domStartTime();
+    }
+    var effStart = START > 0 ? START : pageStart;
     if (START > 0) {
       cfg.starttime = START;
       if (Array.isArray(cfg.playlist)) cfg.playlist.forEach(function (p) { if (p && typeof p === 'object') p.starttime = START; });
     }
     var h = cfg.hlsjsConfig || (cfg.hlsjsConfig = {});
-    h.startFragPrefetch = true;
     var theirs = h.onHlsInit;
     h.onHlsInit = function (hls) {
       if (typeof theirs === 'function') try { theirs(hls); } catch (e) {}
       try { bigBuffer(hls); } catch (e) {}
-      if (START > 0) try { startAt(hls); } catch (e) {}
+      if (effStart > 0) try { startAt(hls, effStart); } catch (e) {}
     };
     return cfg;
   }
@@ -146,7 +175,8 @@
       construct: function (target, args, newTarget) {
         var inst = Reflect.construct(target, args, newTarget);
         try { bigBuffer(inst); } catch (e) {}
-        if (START > 0) try { startAt(inst); } catch (e) {}
+        var eff = START > 0 ? START : domStartTime();
+        if (eff > 0) try { startAt(inst, eff); } catch (e) {}
         return inst;
       }
     });

@@ -69,16 +69,19 @@ private val SECOND_LEVEL = setOf("com", "net", "org", "edu", "gov", "co", "ac", 
  */
 internal val DIRECT_VIDEO_CDN_DOMAINS: List<String> = listOf(
     "tiktokcdn.com", "tiktokcdn-us.com", "ibyteimg.com", "byteimg.com", "ibytedtos.com",
-    "akamaized.net", "akamaihd.net", "cloudfront.net", "jwpcdn.com", "jwplayer.com",
+    "donghuavip16.com", "akamaized.net", "akamaihd.net", "cloudfront.net", "jwpcdn.com", "jwplayer.com",
     "fastly.net", "googlevideo.com", "gstatic.com", "jsdelivr.net", "cdnjs.cloudflare.com",
 )
 
+private val DONGHUA_CDN_RE = Regex("""^(?:[a-z0-9-]+\.)*donghuavip\d*\.com$""")
+
 internal val DIRECT_VIDEO_CDN_RULES: List<String> =
-    DIRECT_VIDEO_CDN_DOMAINS.flatMap { listOf(it, "*.$it") }
+    DIRECT_VIDEO_CDN_DOMAINS.flatMap { listOf(it, "*.$it") } + listOf("*donghuavip*.com")
 
 internal fun isDirectVideoCdn(host: String): Boolean {
     val h = host.lowercase().trim().trimEnd('.')
     if (h.isEmpty()) return false
+    if (DONGHUA_CDN_RE.matches(h)) return true
     return DIRECT_VIDEO_CDN_DOMAINS.any { d -> h == d || (h.length > d.length && h.endsWith(".$d")) }
 }
 
@@ -426,7 +429,7 @@ class Socks5Bridge(private val config: () -> RouteConfig?, private val siteHosts
     /** Tắt proxy: đóng cổng và mọi kết nối đang mở (WebView / Http mở lại kết nối mới theo cài đặt mới). */
     fun close() {
         runCatching { server.close() }
-        open.toList().forEach { runCatching { it.close() } }
+        for (s in open) runCatching { s.close() }
         pool.shutdown()
     }
 
@@ -470,8 +473,8 @@ class Socks5Bridge(private val config: () -> RouteConfig?, private val siteHosts
             reply(o, 0)
             client.soTimeout = 0
             val viaProxy = c.proxied && (c.sitesOnly == false || isSite(host))
-            // Qua Shadowsocks: nhà mạng chỉ thấy dữ liệu đã mã hoá, không đọc được tên trang — khỏi chia nhỏ
-            val hello = if (c.split && (c.ss == null || !viaProxy)) Hello(host, viaProxy, c.disorder) else null
+            // Qua Shadowsocks hoặc CDN video toàn cầu không bị chặn: khỏi cắt nhỏ ClientHello (tránh chậm bắt tay TLS & chờ 4s)
+            val hello = if (c.split && !isDirectVideoCdn(host) && (c.ss == null || !viaProxy)) Hello(host, viaProxy, c.disorder) else null
             if (hello == null) return relay(client, u, null)
             val (ready, pending) = opening(client, u, hello, c, host, ip, port) ?: return
             if (ready !== u) {

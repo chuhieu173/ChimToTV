@@ -9,7 +9,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Looper
 import android.view.ViewGroup
-import android.webkit.WebSettings
 import android.webkit.WebView
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -31,7 +30,7 @@ object PlayerWarmup {
 
     private val trimRegistered = AtomicBoolean(false)
     private val warming = AtomicBoolean(false)
-    @Volatile private var uaWarmed = false
+    @Volatile private var homeWarmScheduled = false
     @Volatile private var pooledWebView: WebView? = null
 
     /** Đọc và giữ trong RAM các tệp JS/HTML của trình phát (an toàn đa luồng). */
@@ -52,13 +51,30 @@ object PlayerWarmup {
     }
 
     /**
+     * Gọi ở `MainActivity.startMain()`: giữ nguyên 2,2 giây đầu mở lạnh hoàn toàn không chạm tới Chromium (`WebViews: 0`),
+     * sau đó khi màn chính đã đứng yên (`IdleHandler`) thì dựng sẵn 1 `WebView` rỗi giống bản gốc để trên TV yếu bấm phim
+     * lần đầu không phải chờ 2–3 giây nạp `libwebviewchromium.so`.
+     */
+    fun warmAfterHomeSettled(context: Context) {
+        val app = context.applicationContext
+        registerTrimCallbacksIfNeeded(app)
+        if (pooledWebView != null && cachedAssets != null) return
+        if (homeWarmScheduled) return
+        homeWarmScheduled = true
+        mainHandler.postDelayed({
+            homeWarmScheduled = false
+            scheduleBackgroundWarmup(app)
+        }, 2_200L)
+    }
+
+    /**
      * Gọi ở cuối `DetailActivity.onCreate`: đợi khung hình đầu tiên vẽ xong (`IdleHandler`) mới nạp assets +
-     * `WebSettings.getDefaultUserAgent` ở luồng nền, rồi tạo sẵn 1 `WebView` rỗi ở lần nhàn tiếp theo của luồng chính.
+     * tạo sẵn 1 `WebView` rỗi ở lần nhàn tiếp theo của luồng chính.
      */
     fun warmFromDetail(context: Context) {
         val app = context.applicationContext
         registerTrimCallbacksIfNeeded(app)
-        if (pooledWebView != null && cachedAssets != null && uaWarmed) return
+        if (pooledWebView != null && cachedAssets != null) return
         runOnMainIdle {
             scheduleBackgroundWarmup(app)
         }
@@ -70,7 +86,7 @@ object PlayerWarmup {
     fun warmFromResumeFocus(context: Context) {
         val app = context.applicationContext
         registerTrimCallbacksIfNeeded(app)
-        if (pooledWebView != null && cachedAssets != null && uaWarmed) return
+        if (pooledWebView != null && cachedAssets != null) return
         scheduleBackgroundWarmup(app)
     }
 
@@ -102,15 +118,13 @@ object PlayerWarmup {
     }
 
     private fun scheduleBackgroundWarmup(app: Context) {
-        if (pooledWebView != null && cachedAssets != null && uaWarmed) return
+        if (pooledWebView != null && cachedAssets != null) return
         if (!warming.compareAndSet(false, true)) return
         AppPools.bg.execute {
             try {
                 runCatching { assets(app) }
-                if (!uaWarmed) {
-                    runCatching { WebSettings.getDefaultUserAgent(app) }
-                    uaWarmed = true
-                }
+                // Không gọi WebSettings.getDefaultUserAgent(app) ở luồng nền vì nó giữ khoá toàn cục WebViewFactory.sProviderLock
+                // trên luồng ưu tiên thấp, làm nghẽn luồng chính nếu người xem trên TV bấm phát ngay lập tức.
                 if (pooledWebView == null) {
                     runOnMainIdle {
                         try {

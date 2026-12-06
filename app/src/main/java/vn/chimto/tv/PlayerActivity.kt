@@ -836,6 +836,7 @@ class PlayerActivity : BaseActivity() {
     private fun injectAgent(html: String, url: String = ""): String {
         val preconnect = if (url.contains("streamfree", ignoreCase = true)) {
             "<link rel=\"preconnect\" href=\"https://p16-ad-sg.ibyteimg.com\" crossorigin>" +
+                "<link rel=\"preconnect\" href=\"https://p21-ad-sg.ibyteimg.com\" crossorigin>" +
                 "<link rel=\"preconnect\" href=\"https://photos.donghuavip16.com\" crossorigin>"
         } else {
             ""
@@ -958,15 +959,13 @@ class PlayerActivity : BaseActivity() {
                 } else {
                     null
                 }
-                PlayPrefetch.prefetchForSource(src, excludeType = pick?.type)
+                // Không gọi prefetchForSource hay tải trùng embedHtml ngay lúc đang mở tập: dành trọn 100% CPU & băng thông
+                // mạng TV cho server đang phát (chỉ tải sẵn các server phụ sau khi video đã chạy ổn định 5s hoặc khi bấm ▼).
                 val firstVideo = if (pick != null && pick.type != PAGE_SERVER) {
                     if (cachedPickVideo != null) {
-                        warmEmbedIfNeeded(cachedPickVideo, src.epUrl)
                         Result.success(cachedPickVideo)
                     } else {
-                        runCatching {
-                            Site.video(src, pick).also { v -> warmEmbedIfNeeded(v, src.epUrl) }
-                        }
+                        runCatching { Site.video(src, pick) }
                     }
                 } else {
                     null
@@ -1026,13 +1025,19 @@ class PlayerActivity : BaseActivity() {
         for (i in 0 until serverRow.childCount) {
             serverRow.getChildAt(i).isActivated = serverRow.getChildAt(i).tag == activeType
         }
-        PlayPrefetch.prefetchForSource(updated, excludeType = activeType)
+        if (started) schedulePostStartPrefetch(1_500L)
     }
 
-    private fun warmEmbedIfNeeded(v: Video, epUrl: String) {
-        if (!v.file && !v.hls && !v.url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
-            PlayPrefetch.prefetchEmbedHtml(v.url, epUrl)
-        }
+    private val postStartPrefetchRun = Runnable {
+        if (isFinishing || isDestroyed || !started) return@Runnable
+        val src = source ?: return@Runnable
+        val activeType = server?.type ?: if (pageMode) PAGE_SERVER else null
+        PlayPrefetch.prefetchForSource(src, excludeType = activeType)
+    }
+
+    private fun schedulePostStartPrefetch(delayMs: Long = 5_000L) {
+        mainHandler.removeCallbacks(postStartPrefetchRun)
+        mainHandler.postDelayed(postStartPrefetchRun, delayMs)
     }
 
     /** Mở thẳng trang tập: trang tự nạp trình phát, injectPageScripts() phóng nó ra toàn màn hình. */
@@ -1066,9 +1071,7 @@ class PlayerActivity : BaseActivity() {
         stopVideo()
         showLoading("Đang tải ${s?.label ?: "trình phát"}…")
         playBackground({
-            (PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s)).also { v ->
-                warmEmbedIfNeeded(v, src.epUrl)
-            }
+            PlayPrefetch.takeVideo(src.epUrl, s?.type) ?: Site.video(src, s)
         }) { r ->
             trace("link trình phát")
             if (t != token) return@playBackground
@@ -1235,6 +1238,7 @@ class PlayerActivity : BaseActivity() {
         pushedSubNote = null
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
+        mainHandler.removeCallbacks(postStartPrefetchRun)
         pageLoad++
         if (!webBlank) {
             webBlank = true
@@ -1269,6 +1273,7 @@ class PlayerActivity : BaseActivity() {
     private fun switchServer(s: Server) {
         val src = source ?: return
         Prefs.setServer(Site.hostOf(src.epUrl), s.type, s.label)
+        if (!Prefs.privateMode) PlayStats.lang(s.label)?.let(Prefs::recordWatchLang)
         currentTime()?.let { resumeAt = it }
         hidePanel()
         playServer(s)
@@ -1657,6 +1662,7 @@ class PlayerActivity : BaseActivity() {
             started = true
             trace("video chạy t=${s.t.toInt()}, báo trước $startHint")
             hideLoading()
+            schedulePostStartPrefetch(5_000L)
             val forceExactResume = exactResumeOnce
             exactResumeOnce = false
             if ((resumeAt > 30 && (s.d <= 0 || resumeAt < s.d - 30)) || (forceExactResume && resumeAt > 0)) {
@@ -2027,6 +2033,10 @@ class PlayerActivity : BaseActivity() {
         if (small) return
         osd.visibility = View.GONE
         hideTouch()
+        source?.let { src ->
+            val activeType = server?.type ?: if (pageMode) PAGE_SERVER else null
+            PlayPrefetch.prefetchForSource(src, excludeType = activeType)
+        }
         // Điểm server mới nhất + tình hình lần xem này
         val host = source?.let { AppProxy.statsHost(Site.hostOf(it.epUrl)) }
         for (i in 0 until serverRow.childCount) {
@@ -2643,6 +2653,7 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(poll)
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
+        mainHandler.removeCallbacks(postStartPrefetchRun)
         mainHandler.removeCallbacks(pauseWebViewRun)
         if (customView != null) hideCustomView()
 
@@ -2736,6 +2747,7 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(hideOsd)
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
+        mainHandler.removeCallbacks(postStartPrefetchRun)
         mainHandler.removeCallbacks(pipClosedCheck)
         mainHandler.removeCallbacks(pauseWebViewRun)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)

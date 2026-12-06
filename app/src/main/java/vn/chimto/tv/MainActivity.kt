@@ -803,6 +803,7 @@ class MainActivity : BaseActivity() {
         showSiteLabel()
         rebuildMenu()
         onMenu(homeEntry())
+        PlayerWarmup.warmAfterHomeSettled(this)
     }
 
     private fun homeEntry() = menuAdapter.items.first { it.kind == Kind.HOME }
