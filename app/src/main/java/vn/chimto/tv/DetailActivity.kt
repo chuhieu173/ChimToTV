@@ -419,7 +419,7 @@ class DetailActivity : BaseActivity() {
         updateButtons()
         // Đang theo dõi: mở phim là đã thấy các tập mới
         d.latestEpisode?.let { Prefs.updateFollow(d.url, d.episodeCount, it.title, seen = true) }
-        HomeFeed.markSeen(d)
+        AppPools.bg.execute { HomeFeed.markSeen(d) }
         showFollow(d)
         btnPlay.focusForRemote()
         if (!relatedLoaded) loadRelated(d)

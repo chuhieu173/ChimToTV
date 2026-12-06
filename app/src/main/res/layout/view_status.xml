@@ -8,7 +8,7 @@
     android:padding="24dp"
     android:visibility="gone">
 
-    <ProgressBar
+    <vn.chimto.tv.SmoothSpinnerView
         android:id="@+id/statusProgress"
         android:layout_width="48dp"
         android:layout_height="48dp"

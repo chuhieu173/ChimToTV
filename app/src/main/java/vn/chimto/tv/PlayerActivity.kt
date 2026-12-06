@@ -273,8 +273,10 @@ class PlayerActivity : BaseActivity() {
     private var webView: WebView? = null
     private lateinit var fullscreen: FrameLayout
     private lateinit var loading: View
-    private lateinit var loadingProgress: ProgressBar
+    private lateinit var loadingProgress: View
     private lateinit var loadingText: TextView
+    private lateinit var loadingHint: TextView
+    private var lastHintTouch: Boolean? = null
     private lateinit var osd: View
     private lateinit var osdTitle: TextView
     private lateinit var osdState: TextView
@@ -347,6 +349,21 @@ class PlayerActivity : BaseActivity() {
     private var nativeFallbackTried = false
     private var webBlank = true
     private var nextPrefetched = false
+    private var groupButtonsBuiltFor: FilmDetail? = null
+    private var serverButtonsBuiltFor: EpisodeSource? = null
+    private var preAttachToken = -1
+    private var preAttachWeb = true
+    private val preAttachPlayerRun = Runnable {
+        if (isFinishing || isDestroyed || preAttachToken != token) return@Runnable
+        if (preAttachWeb) {
+            if (!nativeMode && webView == null) ensureWebView()
+        } else if (exo == null) {
+            ensureExo()
+        }
+    }
+    private val postStartPanelWarmupRun = Runnable {
+        if (!isFinishing && !isDestroyed && started) ensurePanelButtons()
+    }
 
     private fun ensureWebView(): WebView {
         webView?.let { return it }
@@ -550,6 +567,7 @@ class PlayerActivity : BaseActivity() {
         loading = findViewById(R.id.loading)
         loadingProgress = findViewById(R.id.loadingProgress)
         loadingText = findViewById(R.id.loadingText)
+        loadingHint = findViewById(R.id.loadingHint)
         osd = findViewById(R.id.osd)
         osdTitle = findViewById(R.id.osdTitle)
         osdState = findViewById(R.id.osdState)
@@ -658,11 +676,14 @@ class PlayerActivity : BaseActivity() {
         preEpUrl: String? = null,
     ) {
         detail = d
-        // Phim đang theo dõi: đã vào xem thì không còn là "tập mới"
-        d.latestEpisode?.let { Prefs.updateFollow(d.url, d.episodeCount, it.title, seen = true) }
+        // Phim đang theo dõi: đã vào xem thì không còn là "tập mới" (ghi ở luồng nền để không khựng khung đầu)
+        d.latestEpisode?.let { latest ->
+            AppPools.bg.execute { Prefs.updateFollow(d.url, d.episodeCount, latest.title, seen = true) }
+        }
         val g = d.groupOf(epUrl) ?: d.groups.firstOrNull() ?: return showError("Phim này chưa có tập nào.")
         group = g
-        buildGroupButtons(d)
+        groupButtonsBuiltFor = null
+        if (panel.visibility == View.VISIBLE) ensurePanelButtons()
         val i = g.episodes.indexOfFirst { it.url == epUrl }.coerceAtLeast(0)
         val next = intent.getBooleanExtra("continue", false) && Prefs.finished(epUrl) && i + 1 < g.episodes.size
         openEpisode(if (next) i + 1 else i, preSrc = if (next) null else preSrc, preEpUrl = preEpUrl)
@@ -670,21 +691,26 @@ class PlayerActivity : BaseActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView(web: WebView) {
-        web.setBackgroundColor(Color.BLACK)
         web.isFocusable = false
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            setSupportMultipleWindows(true)
-            javaScriptCanOpenWindowsAutomatically = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            useWideViewPort = true
-            loadWithOverviewMode = true
+        if (web.tag != PlayerWarmup.WARM_TAG) {
+            web.setBackgroundColor(Color.BLACK)
+            web.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                useWideViewPort = true
+                loadWithOverviewMode = true
+            }
+            Privacy.apply(web)
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(web, true)
+            }
+            web.tag = PlayerWarmup.WARM_TAG
         }
-        Privacy.apply(web)
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
         web.addJavascriptInterface(ChimToBridge(), "__chimtoNative")
 
         web.webViewClient = object : WebViewClient() {
@@ -885,31 +911,39 @@ class PlayerActivity : BaseActivity() {
         stopVideo()
         episodeUrl = ep.url
         source = null
-        serverRow.removeAllViews()
+        serverButtonsBuiltFor = null
+        if (serverRow.childCount > 0) serverRow.removeAllViews()
         val groupName = group?.name?.takeIf { d.groups.size > 1 }?.let { " ($it)" } ?: ""
         osdTitle.text = "${d.title} — ${ep.title}$groupName"
         panelTitle.text = osdTitle.text
         miniCaption()
-        for (j in 0 until groupRow.childCount) groupRow.getChildAt(j).let { it.isActivated = it.tag == group?.name }
+        syncActivePanelButtons()
         resumeAt = maxOf(Prefs.position(ep.url), minResumeAt)
         introDone = false
-        if (!Prefs.privateMode) Prefs.addHistory(HistoryItem(d.url, d.title, d.poster, ep.title, ep.url, System.currentTimeMillis()))
-        HomeFeed.markSeen(d)
-        // Trang chủ tổng hợp: người hay xem bản thuyết minh / lồng tiếng thì có hàng riêng
-        if (!Prefs.privateMode) group?.name?.let(PlayStats::lang)?.let(Prefs::recordWatchLang)
+        val privateNow = Prefs.privateMode
+        val openedMs = System.currentTimeMillis()
+        val groupLang = group?.name?.let(PlayStats::lang)
+        AppPools.bg.execute {
+            if (!privateNow) {
+                Prefs.addHistory(HistoryItem(d.url, d.title, d.poster, ep.title, ep.url, openedMs))
+                groupLang?.let(Prefs::recordWatchLang)
+            }
+            HomeFeed.markSeen(d)
+        }
         showLoading("Đang mở ${ep.title}…")
         val g = group
         val cleanEpPath = ep.url.substringBefore('?')
         val directStream = cleanEpPath.endsWith(".m3u8", ignoreCase = true) || cleanEpPath.endsWith(".mp4", ignoreCase = true)
         val needsWebLikely = NguonC.isSite(ep.url) || Dexter.isSite(ep.url) || (!ApiSite.isKnown(ep.url) && !directStream)
+        mainHandler.removeCallbacks(preAttachPlayerRun)
         if (needsWebLikely && webView == null) {
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed && !nativeMode && t == token) ensureWebView()
-            }
+            preAttachToken = t
+            preAttachWeb = true
+            mainHandler.postDelayed(preAttachPlayerRun, 36L)
         } else if (!needsWebLikely && exo == null) {
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed && t == token) ensureExo()
-            }
+            preAttachToken = t
+            preAttachWeb = false
+            mainHandler.postDelayed(preAttachPlayerRun, 36L)
         }
         // Trang tập + server dự phòng KKPhim / NguonC + link trình phát đầu tiên: giải quyết liền một mạch ở luồng nền
         // (khỏi vòng về mainHandler rồi gọi stopVideo() lần 2).
@@ -978,8 +1012,9 @@ class PlayerActivity : BaseActivity() {
             r.onSuccess { init ->
                 val src = init.src
                 source = src
-                buildServerButtons(src)
+                serverButtonsBuiltFor = null
                 if (src.pageOnly || init.servers.isEmpty()) {
+                    if (panel.visibility == View.VISIBLE) ensurePanelButtons()
                     if (init.blocked) notice.show("Trang ${Site.hostOf(src.epUrl)} chặn trình phát trong app — trang tập có thể không mở được.", 8000)
                     playPage(src, alreadyStopped = true)
                 } else {
@@ -994,7 +1029,7 @@ class PlayerActivity : BaseActivity() {
                         notice.show("${usual.label} $why gần đây — mở ${pick?.label} (▼ để đổi server).", 6000)
                     }
                     server = pick
-                    for (j in 0 until serverRow.childCount) serverRow.getChildAt(j).let { it.isActivated = it.tag == pick?.type }
+                    if (panel.visibility == View.VISIBLE) ensurePanelButtons()
                     if (pick?.type == PAGE_SERVER) {
                         playPage(src, alreadyStopped = true)
                     } else if (init.firstVideo != null) {
@@ -1020,11 +1055,8 @@ class PlayerActivity : BaseActivity() {
         val updated = KkPhim.attach(cur, extra)
         if (updated === cur) return
         source = updated
-        buildServerButtons(updated)
-        val activeType = server?.type ?: if (pageMode) PAGE_SERVER else null
-        for (i in 0 until serverRow.childCount) {
-            serverRow.getChildAt(i).isActivated = serverRow.getChildAt(i).tag == activeType
-        }
+        serverButtonsBuiltFor = null
+        if (panel.visibility == View.VISIBLE) ensurePanelButtons()
         if (started) schedulePostStartPrefetch(1_500L)
     }
 
@@ -1060,7 +1092,7 @@ class PlayerActivity : BaseActivity() {
     private fun playServer(s: Server?) {
         val src = source ?: return
         server = s
-        for (i in 0 until serverRow.childCount) serverRow.getChildAt(i).let { it.isActivated = it.tag == s?.type }
+        syncActivePanelButtons()
         // "Trình phát của trang" (trang mở thẳng trang tập, có thêm server KKPhim)
         if (s?.type == PAGE_SERVER) {
             ++token
@@ -1239,6 +1271,8 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
         mainHandler.removeCallbacks(postStartPrefetchRun)
+        mainHandler.removeCallbacks(preAttachPlayerRun)
+        mainHandler.removeCallbacks(postStartPanelWarmupRun)
         pageLoad++
         if (!webBlank) {
             webBlank = true
@@ -1249,6 +1283,34 @@ class PlayerActivity : BaseActivity() {
     /** Đánh dấu lần nạp trang + chất lượng muốn xem (hls.html đọc window.__chimtoWantH lúc có danh sách bản). */
     private fun marked(html: String) =
         html.replaceFirst("<head>", "<head><script>window.__chimtoLoad=$pageLoad;window.__chimtoWantH=${Prefs.videoQuality}</script>")
+
+    private fun ensurePanelButtons() {
+        val d = detail
+        if (d != null && groupButtonsBuiltFor !== d) {
+            buildGroupButtons(d)
+            groupButtonsBuiltFor = d
+        }
+        val src = source
+        if (src != null && serverButtonsBuiltFor !== src) {
+            buildServerButtons(src)
+            serverButtonsBuiltFor = src
+        } else if (src == null && serverRow.childCount > 0) {
+            serverRow.removeAllViews()
+            serverLabel.visibility = View.GONE
+        }
+        syncActivePanelButtons()
+    }
+
+    private fun syncActivePanelButtons() {
+        val activeGroup = group?.name
+        for (i in 0 until groupRow.childCount) {
+            groupRow.getChildAt(i).let { it.isActivated = it.tag == activeGroup }
+        }
+        val activeType = server?.type ?: if (pageMode) PAGE_SERVER else null
+        for (i in 0 until serverRow.childCount) {
+            serverRow.getChildAt(i).let { it.isActivated = it.tag == activeType }
+        }
+    }
 
     private fun buildServerButtons(src: EpisodeSource) {
         serverRow.removeAllViews()
@@ -1579,7 +1641,7 @@ class PlayerActivity : BaseActivity() {
     private fun openNextSeason() {
         val g = nextSeason() ?: return
         group = g
-        for (i in 0 until groupRow.childCount) groupRow.getChildAt(i).let { it.isActivated = it.tag == g.name }
+        syncActivePanelButtons()
         openEpisode(0)
     }
 
@@ -1663,6 +1725,8 @@ class PlayerActivity : BaseActivity() {
             trace("video chạy t=${s.t.toInt()}, báo trước $startHint")
             hideLoading()
             schedulePostStartPrefetch(5_000L)
+            mainHandler.removeCallbacks(postStartPanelWarmupRun)
+            mainHandler.postDelayed(postStartPanelWarmupRun, 1_200L)
             val forceExactResume = exactResumeOnce
             exactResumeOnce = false
             if ((resumeAt > 30 && (s.d <= 0 || resumeAt < s.d - 30)) || (forceExactResume && resumeAt > 0)) {
@@ -2033,6 +2097,7 @@ class PlayerActivity : BaseActivity() {
         if (small) return
         osd.visibility = View.GONE
         hideTouch()
+        ensurePanelButtons()
         source?.let { src ->
             val activeType = server?.type ?: if (pageMode) PAGE_SERVER else null
             PlayPrefetch.prefetchForSource(src, excludeType = activeType)
@@ -2381,22 +2446,25 @@ class PlayerActivity : BaseActivity() {
 
     private fun showLoading(text: String) {
         showLoadingHint()
-        loading.visibility = View.VISIBLE
-        loadingProgress.visibility = View.VISIBLE
-        loadingText.text = text
+        if (loadingText.text.toString() != text) loadingText.text = text
+        if (loadingProgress.visibility != View.VISIBLE) loadingProgress.visibility = View.VISIBLE
+        if (loading.visibility != View.VISIBLE) loading.visibility = View.VISIBLE
     }
 
     private fun showError(text: String) {
         showLoadingHint()
-        loading.visibility = View.VISIBLE
-        loadingProgress.visibility = View.GONE
-        loadingText.text = text
+        if (loadingProgress.visibility != View.GONE) loadingProgress.visibility = View.GONE
+        if (loadingText.text.toString() != text) loadingText.text = text
+        if (loading.visibility != View.VISIBLE) loading.visibility = View.VISIBLE
         miniCaption(error = true)
     }
 
     /** Dòng hướng dẫn dưới màn chờ: phím remote, hoặc cách dùng khi đang dùng cảm ứng. */
     private fun showLoadingHint() {
-        findViewById<TextView>(R.id.loadingHint).text = if (TouchUi.active) {
+        val touch = TouchUi.active
+        if (lastHintTouch == touch) return
+        lastHintTouch = touch
+        loadingHint.text = if (touch) {
             "Chạm vào phim để hiện nút điều khiển (dừng / phát, tua, đổi tập, menu, thoát)  •  Chạm đúp trái / phải: lùi / tới 10 giây"
         } else {
             "OK: Dừng / Phát   •   ◀ ▶: Tua   •   ▼: Menu (đổi server, đổi tập)   •   Back: Thoát"
@@ -2748,6 +2816,8 @@ class PlayerActivity : BaseActivity() {
         mainHandler.removeCallbacks(flushSeek)
         mainHandler.removeCallbacks(flushPushedState)
         mainHandler.removeCallbacks(postStartPrefetchRun)
+        mainHandler.removeCallbacks(preAttachPlayerRun)
+        mainHandler.removeCallbacks(postStartPanelWarmupRun)
         mainHandler.removeCallbacks(pipClosedCheck)
         mainHandler.removeCallbacks(pauseWebViewRun)
         if (pipReceiverOn) unregisterReceiver(pipReceiver)

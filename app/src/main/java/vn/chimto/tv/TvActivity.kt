@@ -47,7 +47,7 @@ class TvActivity : BaseActivity() {
     private lateinit var groupsView: RecyclerView
     private lateinit var grid: RecyclerView
     private lateinit var empty: View
-    private lateinit var spinner: ProgressBar
+    private lateinit var spinner: View
     private lateinit var message: TextView
     private lateinit var btnAdd: View
     private lateinit var layout: GridLayoutManager

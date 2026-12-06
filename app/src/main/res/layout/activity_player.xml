@@ -40,7 +40,7 @@
         android:orientation="vertical"
         android:padding="40dp">
 
-        <ProgressBar
+        <vn.chimto.tv.SmoothSpinnerView
             android:id="@+id/loadingProgress"
             android:layout_width="52dp"
             android:layout_height="52dp"
@@ -48,7 +48,7 @@
 
         <TextView
             android:id="@+id/loadingText"
-            android:layout_width="wrap_content"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:gravity="center"

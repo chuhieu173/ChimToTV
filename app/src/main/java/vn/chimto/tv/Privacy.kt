@@ -23,6 +23,9 @@ object Privacy {
 
     @Volatile var userAgent: String = reduce("Chrome/$FALLBACK_MAJOR.0.0.0 Mobile")
         private set
+    @Volatile private var learnedInSession = false
+    @Volatile private var cachedMetaUa: String? = null
+    @Volatile private var cachedMeta: UserAgentMetadata? = null
 
     /** Lúc mở app: lấy User-Agent đã lưu; chưa có thì dùng bản dự phòng, cập nhật khi lần đầu mở WebView (không nạp WebView lúc mở app). */
     fun init(context: Context) {
@@ -54,24 +57,34 @@ object Privacy {
     fun apply(web: WebView) {
         AppProxy.ensureWebViewProxy()
         val s = web.settings
-        learn(s.userAgentString)
-        s.userAgentString = userAgent
+        if (!learnedInSession) {
+            learnedInSession = true
+            learn(s.userAgentString)
+        }
+        val ua = userAgent
+        s.userAgentString = ua
         // WebView 138 (TX3, 11/2026) nhận lệnh này nhưng vẫn gửi tên gói; giữ lại cho bản WebView làm theo
         if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
             WebSettingsCompat.setRequestedWithHeaderOriginAllowList(s, emptySet())
         }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)) {
-            val major = CHROME_MAJOR.find(userAgent)?.groupValues?.get(1) ?: FALLBACK_MAJOR
-            val brand = UserAgentMetadata.BrandVersion.Builder()
-                .setBrand("Chromium").setMajorVersion(major).setFullVersion("$major.0.0.0").build()
-            WebSettingsCompat.setUserAgentMetadata(
-                s,
+            val meta = if (cachedMetaUa == ua && cachedMeta != null) {
+                cachedMeta!!
+            } else {
+                val major = CHROME_MAJOR.find(ua)?.groupValues?.get(1) ?: FALLBACK_MAJOR
+                val brand = UserAgentMetadata.BrandVersion.Builder()
+                    .setBrand("Chromium").setMajorVersion(major).setFullVersion("$major.0.0.0").build()
                 UserAgentMetadata.Builder()
                     .setBrandVersionList(listOf(brand)).setFullVersion("$major.0.0.0")
                     .setPlatform("Android").setPlatformVersion("10.0.0").setModel("")
-                    .setMobile(" Mobile" in userAgent)
-                    .build(),
-            )
+                    .setMobile(" Mobile" in ua)
+                    .build()
+                    .also {
+                        cachedMetaUa = ua
+                        cachedMeta = it
+                    }
+            }
+            WebSettingsCompat.setUserAgentMetadata(s, meta)
         }
     }
 }

@@ -22,7 +22,7 @@ import androidx.recyclerview.widget.RecyclerView
 
 /** Lớp phủ đang tải / lỗi (layout view_status). */
 class StatusView(private val root: View) {
-    private val progress = root.findViewById<ProgressBar>(R.id.statusProgress)
+    private val progress = root.findViewById<View>(R.id.statusProgress)
     private val text = root.findViewById<TextView>(R.id.statusText)
     private val retry = root.findViewById<TextView>(R.id.statusRetry)
 

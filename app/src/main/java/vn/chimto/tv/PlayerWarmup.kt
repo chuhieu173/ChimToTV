@@ -9,6 +9,8 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Looper
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebSettings
 import android.webkit.WebView
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -25,12 +27,15 @@ data class PlayerAssets(
  * lúc mở lạnh [MainActivity] (`WebViews: 0`).
  */
 object PlayerWarmup {
+    internal const val WARM_TAG = "chimto_warm_wv"
+
     private val assetsLock = Any()
     @Volatile private var cachedAssets: PlayerAssets? = null
 
     private val trimRegistered = AtomicBoolean(false)
     private val warming = AtomicBoolean(false)
     @Volatile private var homeWarmScheduled = false
+    @Volatile private var detailWarmScheduled = false
     @Volatile private var pooledWebView: WebView? = null
 
     /** Đọc và giữ trong RAM các tệp JS/HTML của trình phát (an toàn đa luồng). */
@@ -64,20 +69,25 @@ object PlayerWarmup {
         mainHandler.postDelayed({
             homeWarmScheduled = false
             scheduleBackgroundWarmup(app)
-        }, 2_200L)
+        }, 1_800L)
     }
 
     /**
-     * Gọi ở cuối `DetailActivity.onCreate`: đợi khung hình đầu tiên vẽ xong (`IdleHandler`) mới nạp assets +
-     * tạo sẵn 1 `WebView` rỗi ở lần nhàn tiếp theo của luồng chính.
+     * Gọi ở cuối `DetailActivity.onCreate`: chờ hiệu ứng chuyển màn (~250ms) kết thúc hoàn toàn rồi mới
+     * nạp assets + tạo sẵn 1 `WebView` rỗi ở lần nhàn tiếp theo của luồng chính để vòng xoay chờ không bị khựng.
      */
     fun warmFromDetail(context: Context) {
         val app = context.applicationContext
         registerTrimCallbacksIfNeeded(app)
         if (pooledWebView != null && cachedAssets != null) return
-        runOnMainIdle {
-            scheduleBackgroundWarmup(app)
-        }
+        if (detailWarmScheduled) return
+        detailWarmScheduled = true
+        mainHandler.postDelayed({
+            detailWarmScheduled = false
+            runOnMainIdle {
+                scheduleBackgroundWarmup(app)
+            }
+        }, 320L)
     }
 
     /**
@@ -104,8 +114,8 @@ object PlayerWarmup {
             try {
                 (pooled.parent as? ViewGroup)?.removeView(pooled)
                 (pooled.context as? MutableContextWrapper)?.baseContext = app
-                // Chạm thử settings để chắc chắn WebView chưa bị hệ thống / trim huỷ ngầm
-                pooled.settings.javaScriptEnabled = true
+                // Kiểm tra settings còn sống mà không gọi lại setter Mojo IPC dư thừa
+                checkNotNull(pooled.settings)
                 return pooled
             } catch (_: Throwable) {
                 runCatching {
@@ -149,11 +159,23 @@ object PlayerWarmup {
             AppProxy.ensureWebViewProxy()
             val web = WebView(MutableContextWrapper(app))
             web.setBackgroundColor(Color.BLACK)
+            web.isFocusable = false
             web.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 mediaPlaybackRequiresUserGesture = false
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                useWideViewPort = true
+                loadWithOverviewMode = true
             }
+            Privacy.apply(web)
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(web, true)
+            }
+            web.tag = WARM_TAG
             pooledWebView = web
         }
     }
