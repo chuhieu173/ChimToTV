@@ -55,10 +55,13 @@ object PlayerWarmup {
         }
     }
 
+    /** Đã có sẵn 1 WebView rỗi được làm ấm sẵn trong pool (gắn vào `PlayerActivity` chỉ mất vài ms). */
+    fun hasWarmWebView(): Boolean = pooledWebView != null
+
     /**
-     * Gọi ở `MainActivity.startMain()`: giữ nguyên 2,2 giây đầu mở lạnh hoàn toàn không chạm tới Chromium (`WebViews: 0`),
-     * sau đó khi màn chính đã đứng yên (`IdleHandler`) thì dựng sẵn 1 `WebView` rỗi giống bản gốc để trên TV yếu bấm phim
-     * lần đầu không phải chờ 2–3 giây nạp `libwebviewchromium.so`.
+     * Gọi ở `MainActivity.startMain()` và khi quay lại màn chính sau khi thoát trình phát: giữ nguyên khung hình mở lạnh
+     * đầu tiên không chạm Chromium (`WebViews: 0`), sau 0,9 giây dựng sẵn 1 `WebView` rỗi để trên TV yếu bấm phim không
+     * phải chờ 2–3 giây nạp `libwebviewchromium.so` hay khởi tạo lại tiến trình renderer.
      */
     fun warmAfterHomeSettled(context: Context) {
         val app = context.applicationContext
@@ -69,12 +72,12 @@ object PlayerWarmup {
         mainHandler.postDelayed({
             homeWarmScheduled = false
             scheduleBackgroundWarmup(app)
-        }, 1_800L)
+        }, 900L)
     }
 
     /**
-     * Gọi ở cuối `DetailActivity.onCreate`: chờ hiệu ứng chuyển màn (~250ms) kết thúc hoàn toàn rồi mới
-     * nạp assets + tạo sẵn 1 `WebView` rỗi ở lần nhàn tiếp theo của luồng chính để vòng xoay chờ không bị khựng.
+     * Gọi ở cuối `DetailActivity.onCreate` và `onResume`: chờ hiệu ứng chuyển màn (~240ms) kết thúc rồi nạp assets +
+     * tạo sẵn 1 `WebView` rỗi (có trần chờ 250ms để việc tải poster liên tục không trì hoãn làm ấm WebView).
      */
     fun warmFromDetail(context: Context) {
         val app = context.applicationContext
@@ -84,10 +87,8 @@ object PlayerWarmup {
         detailWarmScheduled = true
         mainHandler.postDelayed({
             detailWarmScheduled = false
-            runOnMainIdle {
-                scheduleBackgroundWarmup(app)
-            }
-        }, 320L)
+            scheduleBackgroundWarmup(app)
+        }, 240L)
     }
 
     /**
@@ -130,13 +131,27 @@ object PlayerWarmup {
     private fun scheduleBackgroundWarmup(app: Context) {
         if (pooledWebView != null && cachedAssets != null) return
         if (!warming.compareAndSet(false, true)) return
+        if (cachedAssets != null) {
+            if (pooledWebView == null) {
+                runOnMainIdleBounded(250L) {
+                    try {
+                        createPooledIfNeeded(app)
+                    } finally {
+                        warming.set(false)
+                    }
+                }
+            } else {
+                warming.set(false)
+            }
+            return
+        }
         AppPools.bg.execute {
             try {
                 runCatching { assets(app) }
                 // Không gọi WebSettings.getDefaultUserAgent(app) ở luồng nền vì nó giữ khoá toàn cục WebViewFactory.sProviderLock
                 // trên luồng ưu tiên thấp, làm nghẽn luồng chính nếu người xem trên TV bấm phát ngay lập tức.
                 if (pooledWebView == null) {
-                    runOnMainIdle {
+                    runOnMainIdleBounded(250L) {
                         try {
                             createPooledIfNeeded(app)
                         } finally {
@@ -229,20 +244,24 @@ object PlayerWarmup {
         })
     }
 
-    private fun runOnMainIdle(block: () -> Unit) {
-        val main = Looper.getMainLooper()
-        if (main != null && Looper.myLooper() == main) {
+    private fun runOnMainIdleBounded(timeoutMs: Long, block: () -> Unit) {
+        val ran = AtomicBoolean(false)
+        val invoke = Runnable {
+            if (ran.compareAndSet(false, true)) block()
+        }
+        val schedule = Runnable {
             Looper.myQueue().addIdleHandler {
-                block()
+                mainHandler.removeCallbacks(invoke)
+                invoke.run()
                 false
             }
+            mainHandler.postDelayed(invoke, timeoutMs)
+        }
+        val main = Looper.getMainLooper()
+        if (main != null && Looper.myLooper() == main) {
+            schedule.run()
         } else {
-            mainHandler.post {
-                Looper.myQueue().addIdleHandler {
-                    block()
-                    false
-                }
-            }
+            mainHandler.post(schedule)
         }
     }
 }

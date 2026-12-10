@@ -71,10 +71,13 @@
   // Chỗ bắt đầu app báo trước (xem tiếp / đã đánh dấu nhạc mở đầu) HOẶC data-starttime của chính trang (vd Mục Thần Ký 136s):
   // khoá ngay startPosition cho hls.js tải thẳng đoạn đó, tuyệt đối không tải thừa đoạn 0s ở đầu tập.
   var START = window.__chimtoStart || 0;
+  var cachedDomStart = -1;
   function domStartTime() {
+    if (cachedDomStart >= 0) return cachedDomStart;
     try {
       var el = document.getElementById('hrm-player') || document.querySelector('[data-starttime]');
       var v = el && el.dataset ? Number(el.dataset.starttime || 0) : 0;
+      if (v > 0) cachedDomStart = v;
       return v > 0 ? v : 0;
     } catch (e) { return 0; }
   }
@@ -252,10 +255,16 @@
     for (var i = 0; i < v.buffered.length; i++) {
       if (v.buffered.start(i) <= t + 0.5 && t < v.buffered.end(i)) ahead = v.buffered.end(i) - t;
     }
+    // Khi app đã báo trước START (xem tiếp / bỏ intro) hoặc trang có data-starttime: ở sự kiện loadedmetadata đầu tiên
+    // video.currentTime vẫn còn bằng 0 trước khi hls.js/JW kịp nhảy tới mốc bắt đầu → chưa báo ready:true để app không
+    // gửi thêm lệnh seekTo thừa làm khựng giải mã; nếu trình phát bỏ qua START và nạp đệm từ 0s thì vẫn nhả ngay để app tua.
+    var effTarget = START > 0 ? START : domStartTime();
+    var bufNearTarget = v.buffered.length > 0 && v.buffered.start(0) >= effTarget - 25;
+    var preSeek = effTarget > 10 && t < 2 && (v.seeking || (v.readyState < 3 && (!v.buffered.length || bufNearTarget)));
     return {
-      chimto: 'state', ready: v.readyState > 0, t: t,
+      chimto: 'state', ready: v.readyState > 0 && !preSeek, t: t,
       d: isFinite(v.duration) ? v.duration : 0, paused: v.paused, ended: v.ended,
-      waiting: !v.paused && v.readyState < 3,
+      waiting: !v.paused && (v.readyState < 3 || !!v.seeking),
       df: q ? q.droppedVideoFrames : (v.webkitDroppedFrameCount || 0),
       tf: q ? q.totalVideoFrames : (v.webkitDecodedFrameCount || 0),
       ahead: Math.round(ahead), buf: window.__chimtoBuffer || 0,
@@ -409,7 +418,7 @@
     if (rampTimer) { clearTimeout(rampTimer); rampTimer = 0; }
   }
 
-  ['loadedmetadata', 'loadeddata', 'canplay'].forEach(function (ev) {
+  ['loadedmetadata', 'loadeddata', 'canplay', 'seeked'].forEach(function (ev) {
     document.addEventListener(ev, function (e) {
       var t = e && e.target;
       if (!t || t.tagName !== 'VIDEO') return;

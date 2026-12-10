@@ -30,23 +30,35 @@ object AppPools {
 
     /** General background work (disk/prefs/SQLite/startup warmups). */
     val bg: ExecutorService = ThreadPoolExecutor(
-        2, 4, 30L, TimeUnit.SECONDS,
+        4, 4, 30L, TimeUnit.SECONDS,
         LinkedBlockingQueue(),
         factory("chimto-bg", 4),
     ).apply { allowCoreThreadTimeOut(true) }
 
     /** Network fetches (feeds, detail/source APIs, related, IMDb, Dexter seasons). */
     val net: ExecutorService = ThreadPoolExecutor(
-        6, 12, 30L, TimeUnit.SECONDS,
+        10, 10, 30L, TimeUnit.SECONDS,
         LinkedBlockingQueue(),
         factory("chimto-net", 4),
     ).apply { allowCoreThreadTimeOut(true) }
 
-    /** Dedicated low-contention pool for episode/video prefetching. */
+    /**
+     * Dedicated LIFO pool for episode/video/embed prefetching.
+     * Uses normal-low foreground priority (4, never THREAD_PRIORITY_BACKGROUND/+10) so Android TV does not
+     * cgroup-throttle tasks that PlayerActivity joins via takeSource/takeVideo/takeEmbedHtml, and LIFO so
+     * the most recently focused episode & active server's embed HTML jump ahead of stale prefetches.
+     */
     val prefetch: ExecutorService = ThreadPoolExecutor(
-        2, 4, 30L, TimeUnit.SECONDS,
+        4, 4, 30L, TimeUnit.SECONDS,
+        LifoQueue(),
+        factory("chimto-prefetch", 4),
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    /** Non-critical background warmups (startup DoH prewarm) isolated from PlayPrefetch and AppPools.net. */
+    val warm: ExecutorService = ThreadPoolExecutor(
+        2, 2, 30L, TimeUnit.SECONDS,
         LinkedBlockingQueue(),
-        factory("chimto-prefetch", Process.THREAD_PRIORITY_BACKGROUND),
+        factory("chimto-warm", Process.THREAD_PRIORITY_BACKGROUND),
     ).apply { allowCoreThreadTimeOut(true) }
 
     /** Delayed maintenance tasks (cache trims, deferred housekeeping). */

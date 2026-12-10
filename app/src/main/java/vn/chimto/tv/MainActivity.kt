@@ -880,6 +880,7 @@ class MainActivity : BaseActivity() {
         if (homeToken == token || active?.kind == Kind.FOLLOWS) Follows.check(this, done = ::onFollowsChecked)
         Iptv.listen(tvChanged)
         if (onHome()) loadTv()
+        if (!PlayerWarmup.hasWarmWebView()) PlayerWarmup.warmAfterHomeSettled(this)
     }
 
     /** Chọn xong người xem ở màn "Ai đang xem?" (đã nhập đúng mã PIN nếu có). */

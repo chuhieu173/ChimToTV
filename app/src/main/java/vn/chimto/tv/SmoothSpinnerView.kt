@@ -210,7 +210,7 @@ class SmoothSpinnerView @Keep @JvmOverloads constructor(
 
             private fun ensureHandlerLocked(): Handler {
                 handler?.let { return it }
-                val ht = HandlerThread("chimto-spinner", Process.THREAD_PRIORITY_DISPLAY).apply {
+                val ht = HandlerThread("chimto-spinner", Process.THREAD_PRIORITY_DEFAULT).apply {
                     isDaemon = true
                     start()
                 }

@@ -366,6 +366,7 @@ class DetailActivity : BaseActivity() {
             val activeUrl = Prefs.historyFor(detail!!.url)?.epUrl
             adapter.refreshWatched(activeUrl)
             scrollToResume()
+            PlayerWarmup.warmFromDetail(this)
         }
     }
 

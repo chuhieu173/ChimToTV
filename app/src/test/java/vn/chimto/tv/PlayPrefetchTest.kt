@@ -128,6 +128,15 @@ class PlayPrefetchTest {
         // pageOnly returns empty
         val pageOnly = EpisodeSource(ep, emptyList(), "", "", "", null, null, pageMode = true)
         assertTrue(PlayPrefetch.candidateServers(pageOnly).isEmpty())
+
+        // ARM 32-bit: defaultServer picks V2 and 4K prefetch orders V2 ahead of V1
+        val prevArm32 = PlayStats.isArm32Override
+        try {
+            PlayStats.isArm32Override = true
+            assertEquals(listOf("pro", "vip4k_v2", "vip4k", "kk-vs"), PlayPrefetch.candidateServers(srcVs.copy(servers = vsServers.drop(1))).map { it.type })
+        } finally {
+            PlayStats.isArm32Override = prevArm32
+        }
     }
 
     @Test
@@ -177,6 +186,8 @@ class PlayPrefetchTest {
         val once = PlayPrefetch.injectPreconnects(rawHtml, embedUrl)
         assertTrue(once.contains("""<head lang="vi"><link rel="preconnect" href="https://ssl.p.jwpcdn.com" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>"""))
+        assertTrue(once.contains("""<link rel="preconnect" href="https://p16-ad-site-sign-sg.tiktokcdn.com" crossorigin>"""))
+        assertTrue(once.contains("""<link rel="preconnect" href="https://p19-ad-site-sign-sg.tiktokcdn.com" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://p16-ad-sg.ibyteimg.com" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://p21-ad-sg.ibyteimg.com" crossorigin>"""))
         assertTrue(once.contains("""<link rel="preconnect" href="https://photos.donghuavip16.com" crossorigin>"""))
@@ -188,11 +199,54 @@ class PlayPrefetchTest {
         val twice = PlayPrefetch.injectPreconnects(once, embedUrl)
         assertEquals(once, twice)
 
+        // Streamfree V2 (/embed/v/) preconnects donghuavip9 + donghuavip16
+        val v2 = PlayPrefetch.injectPreconnects(rawHtml, "https://streamfree.vip/embed/v/VmaWf05a")
+        assertTrue(v2.contains("""<link rel="preconnect" href="https://photos.donghuavip9.com" crossorigin>"""))
+        assertTrue(v2.contains("""<link rel="preconnect" href="https://photos.donghuavip16.com" crossorigin>"""))
+        assertFalse(v2.contains("tiktokcdn.com"))
+
         // Non-streamfree embed omits streamfree-specific CDNs
         val other = PlayPrefetch.injectPreconnects(rawHtml, "https://player.example.org/embed/1")
         assertTrue(other.contains("""href="https://ssl.p.jwpcdn.com""""))
         assertFalse(other.contains("ibyteimg.com"))
         assertFalse(other.contains("donghuavip16.com"))
+        assertFalse(other.contains("donghuavip9.com"))
+        assertFalse(other.contains("tiktokcdn.com"))
+    }
+
+    @Test
+    fun prefetchPoolScalesToFourConcurrentWorkersAndPrioritizeSkipsStaleEpisodes() {
+        val arrived = CountDownLatch(4)
+        val release = CountDownLatch(1)
+        repeat(4) {
+            AppPools.prefetch.execute {
+                arrived.countDown()
+                release.await(3, TimeUnit.SECONDS)
+            }
+        }
+        try {
+            assertTrue("AppPools.prefetch must run 4 concurrent tasks (not stuck at 2)", arrived.await(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+        }
+
+        PlayPrefetch.clear()
+        val staleEp = "https://yanhh3d.ee/tu-tien/muc-than-ky/tap-112.html"
+        val activeEp = "https://yanhh3d.ee/tu-tien/muc-than-ky/tap-91.html"
+        PlayPrefetch.prioritize(activeEp)
+        val staleSrc = EpisodeSource(
+            staleEp,
+            listOf(Server("Thuyết minh 4k V1", "vip4ktm")),
+            "1043",
+            "tap-112",
+            "1",
+            "http://127.0.0.1:1/player.php",
+            null,
+            false,
+        )
+        PlayPrefetch.prefetchForSource(staleSrc)
+        assertNull(PlayPrefetch.takeVideo(staleEp, "vip4ktm", waitInFlightMs = 200))
+        PlayPrefetch.clear()
     }
 
     @Test

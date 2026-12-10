@@ -66,17 +66,18 @@ class App : Application() {
         val hosts = (listOfNotNull(
             Site.hostOf(Prefs.baseUrl),
             resumeHosts.firstOrNull(),
+            "streamfree.vip",
             "phimapi.com",
             "phimimg.com",
             "phim.nguonc.com",
         ) + resumeHosts + siteHosts).distinct()
         if (hosts.isEmpty()) return
         // Hỏi tuần tự host đầu tiên trước để mở sẵn 1 kết nối TLS keep-alive + session ticket vào Doh.idle (~120 ms),
-        // tránh bắn 10 kết nối SSL lạnh cùng lúc làm nghẽn toàn bộ AppPools.net tới ~1,5 giây lúc mở app trên TV.
-        AppPools.prefetch.execute {
+        // chạy trên AppPools.warm riêng để không bao giờ tranh hàng đợi với PlayPrefetch hay AppPools.net.
+        AppPools.warm.execute {
             runCatching { Doh.resolveAll(hosts.first()) }
             for (h in hosts.drop(1)) {
-                AppPools.prefetch.execute { runCatching { Doh.resolveAll(h) } }
+                AppPools.warm.execute { runCatching { Doh.resolveAll(h) } }
             }
         }
     }

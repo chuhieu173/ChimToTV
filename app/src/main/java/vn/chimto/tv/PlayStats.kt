@@ -12,6 +12,54 @@ import kotlin.math.roundToInt
  */
 object PlayStats {
     private const val KEEP = 8
+    private val V1_RE = Regex("""\bv1\b""")
+    private val V2_RE = Regex("""\bv2\b""")
+
+    /** Ghi đè trong unit test JVM để mô phỏng thiết bị ARM 32-bit (null = đọc từ Build.SUPPORTED_ABIS). */
+    internal var isArm32Override: Boolean? = null
+
+    /**
+     * Thiết bị Android ARM 32-bit (không có ABI 64-bit, vd Sony BRAVIA / TV box armeabi-v7a):
+     * phân đoạn V1 (/embed/vt/, PNG + fMP4 mã hoá JS) tốn ~4,5 giây giải mã đầu trên CPU 32-bit, còn V2 (/embed/v/,
+     * MPEG-TS thuần) mở nhanh gần gấp đôi (~3,7 s so với ~7,3 s) → tự ưu tiên chọn / gợi ý V2 cùng ngôn ngữ và độ phân giải.
+     */
+    fun isArm32Device(): Boolean = isArm32Override ?: run {
+        val abis = runCatching { android.os.Build.SUPPORTED_ABIS }.getOrNull() ?: return@run false
+        abis.isNotEmpty() && abis.none { it.contains("64") } && abis.any { it.startsWith("armeabi") }
+    }
+
+    fun isV1(s: Server): Boolean {
+        val p = plain(s.label)
+        return V1_RE.containsMatchIn(p) && !V2_RE.containsMatchIn(p)
+    }
+
+    fun isV2(s: Server): Boolean {
+        val p = plain(s.label)
+        return V2_RE.containsMatchIn(p)
+    }
+
+    /** Bản V2 tương ứng của một server V1 (cùng ngôn ngữ, cùng độ phân giải; vd «Thuyết minh 4k V1» → «Thuyết minh 4k V2»). */
+    fun v2Counterpart(servers: List<Server>, current: Server): Server? {
+        if (!isV1(current)) return null
+        val r = resolution(current.label)
+        return servers.firstOrNull { c ->
+            c != current && isV2(c) && sameLang(c, current) && resolution(c.label) == r
+        }
+    }
+
+    /** Server V2 này có bản V1 song song cùng ngôn ngữ & độ phân giải trong danh sách (để gắn nhãn «khuyên dùng» trên ARM 32-bit). */
+    fun hasV1Sibling(servers: List<Server>, server: Server): Boolean {
+        if (!isV2(server)) return false
+        val r = resolution(server.label)
+        return servers.any { c -> c != server && isV1(c) && sameLang(c, server) && resolution(c.label) == r }
+    }
+
+    /** Server mặc định khi người xem chưa chọn server cho trang: trên ARM 32-bit tự ưu tiên bản V2 của server đầu tiên nếu có. */
+    fun defaultServer(servers: List<Server>, preferV2: Boolean = isArm32Device()): Server? {
+        val first = servers.firstOrNull() ?: return null
+        if (!preferV2) return first
+        return v2Counterpart(servers, first) ?: first
+    }
 
     /** level: 0 mượt, 1 hơi giật, 2 hay giật, 3 hay lỗi (không chạy được), -1 chưa đủ dữ liệu. */
     class Score(val level: Int, val startSec: Int?, val stallPct: Double) {
@@ -90,17 +138,39 @@ object PlayStats {
      * ngôn ngữ còn phát được dù hay giật, rồi tới server chưa thử (không sang server chưa thử mà nét hơn).
      */
     fun choose(host: String?, servers: List<Server>, current: Server?): Server? =
-        choose(servers, current) { score(host, it.type) }
+        choose(servers, current, preferV2 = isArm32Device()) { score(host, it.type) }
 
-    fun choose(servers: List<Server>, current: Server?, score: (Server) -> Score): Server? {
-        if (current == null || score(current).level < 2) return current
+    fun choose(
+        servers: List<Server>,
+        current: Server?,
+        score: (Server) -> Score,
+    ): Server? = choose(servers, current, preferV2 = false, score = score)
+
+    fun choose(
+        servers: List<Server>,
+        current: Server?,
+        preferV2: Boolean,
+        score: (Server) -> Score,
+    ): Server? {
+        if (current == null) return null
+        val curScore = score(current)
+        if (preferV2 && isV1(current)) {
+            val v2 = v2Counterpart(servers, current)
+            if (v2 != null) {
+                val v2Score = score(v2)
+                val v1SlowOrBad = curScore.level >= 2 || (curScore.startSec != null && curScore.startSec >= 5)
+                if (v1SlowOrBad && v2Score.level < 2) return v2
+            }
+        }
+        if (curScore.level < 2) return current
         val same = servers.filter { sameLang(it, current) }.map { it to score(it) }
         same.filter { it.second.level in 0..1 }
-            .minWithOrNull(compareBy({ it.second.level }, { it.second.stallPct }))?.let { return it.first }
-        if (score(current).level < 3) return current
+            .minWithOrNull(compareBy({ it.second.level }, { if (preferV2 && isV2(it.first)) 0 else 1 }, { it.second.stallPct }))
+            ?.let { return it.first }
+        if (curScore.level < 3) return current
         val r = resolution(current.label)
         return same.filter { (s, sc) -> s != current && sc.level != 3 && (sc.level >= 0 || r == null || (resolution(s.label) ?: r) <= r) }
-            .minWithOrNull(compareBy({ if (it.second.level < 0) 3 else it.second.level }, { it.second.stallPct }))?.first ?: current
+            .minWithOrNull(compareBy({ if (it.second.level < 0) 3 else it.second.level }, { if (preferV2 && isV2(it.first)) 0 else 1 }, { it.second.stallPct }))?.first ?: current
     }
 
     /**
@@ -109,14 +179,25 @@ object PlayStats {
      * Không gợi ý server chưa thử mà nét hơn (đang giật mà sang 4K thì càng giật), bỏ qua server hay giật.
      */
     fun alternative(host: String?, servers: List<Server>, current: Server): Pair<Server, Score>? =
-        alternative(servers, current) { score(host, it.type) }
+        alternative(servers, current, preferV2 = isArm32Device()) { score(host, it.type) }
 
-    fun alternative(servers: List<Server>, current: Server, score: (Server) -> Score): Pair<Server, Score>? {
+    fun alternative(
+        servers: List<Server>,
+        current: Server,
+        score: (Server) -> Score,
+    ): Pair<Server, Score>? = alternative(servers, current, preferV2 = false, score = score)
+
+    fun alternative(
+        servers: List<Server>,
+        current: Server,
+        preferV2: Boolean,
+        score: (Server) -> Score,
+    ): Pair<Server, Score>? {
         val r = resolution(current.label)
         val lower = { s: Server -> r != null && (resolution(s.label) ?: r) < r }
         return servers.filter { it != current && sameLang(it, current) }.map { it to score(it) }
             .filter { (s, sc) -> sc.level in 0..1 || (sc.level < 0 && (r == null || (resolution(s.label) ?: r) <= r)) }
-            .minWithOrNull(compareBy({ if (it.second.level < 0) 2 else it.second.level }, { lower(it.first) }, { it.second.stallPct }))
+            .minWithOrNull(compareBy({ if (it.second.level < 0) 2 else it.second.level }, { lower(it.first) }, { if (preferV2 && isV2(it.first)) 0 else 1 }, { it.second.stallPct }))
     }
 
     /** Tên server bỏ dấu, chữ thường: "Thuyết minh 1080 V1" → "thuyet minh 1080 v1". */

@@ -35,7 +35,7 @@ fun Context.colorOf(id: Int): Int =
 
 val mainHandler = Handler(Looper.getMainLooper())
 private val io: ExecutorService = AppPools.fifoPool(6, "chimto-io")
-private val playIo: ExecutorService = AppPools.fifoPool(2, "chimto-play")
+internal val playIo: ExecutorService = AppPools.fifoPool(4, "chimto-play")
 
 /** Chạy work ở luồng nền rồi trả kết quả về luồng chính (bỏ qua nếu màn hình đã đóng). */
 /** Như background nhưng luôn gọi done (việc nền không gắn với một màn hình, vd kiểm phim theo dõi). */

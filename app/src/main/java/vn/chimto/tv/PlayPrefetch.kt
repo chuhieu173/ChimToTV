@@ -49,9 +49,13 @@ object PlayPrefetch {
     private const val STREAMFREE_CDN_1 = "p16-ad-sg.ibyteimg.com"
     private const val STREAMFREE_CDN_1B = "p21-ad-sg.ibyteimg.com"
     private const val STREAMFREE_CDN_2 = "photos.donghuavip16.com"
+    private const val STREAMFREE_CDN_2B = "photos.donghuavip9.com"
+    private const val STREAMFREE_TIKTOK_1 = "p16-ad-site-sign-sg.tiktokcdn.com"
+    private const val STREAMFREE_TIKTOK_2 = "p19-ad-site-sign-sg.tiktokcdn.com"
 
     /** Hook để nhánh HLS (FilmHlsCache) tải sẵn playlist master + variant mà không tạo phụ thuộc trực tiếp lúc tách nhánh. */
     @Volatile var onHlsVideoPrefetched: ((Video, String) -> Unit)? = null
+    @Volatile private var latestEpUrl: String? = null
 
     private data class Entry<T>(val value: T, val at: Long)
 
@@ -62,6 +66,16 @@ object PlayPrefetch {
     private val inFlightVideo = ConcurrentHashMap<String, FutureTask<Video?>>()
     private val inFlightEmbed = ConcurrentHashMap<String, FutureTask<PrefetchedEmbed?>>()
     private val inFlightResume = ConcurrentHashMap.newKeySet<String>()
+
+    /** Đánh dấu tập đang ưu tiên mở/trỏ tới để các tập cũ (vd tập mới nhất khi vừa mở Chi tiết) thôi đẻ thêm job tải nền. */
+    fun prioritize(epUrl: String) {
+        if (epUrl.isNotBlank()) latestEpUrl = epUrl
+    }
+
+    private fun isStaleEpisode(epUrl: String): Boolean {
+        val active = latestEpUrl
+        return active != null && active != epUrl
+    }
 
     private fun videoKey(epUrl: String, serverType: String?) = "$epUrl|${serverType.orEmpty()}"
 
@@ -84,6 +98,7 @@ object PlayPrefetch {
     fun prefetch(d: FilmDetail, group: EpisodeGroup?, ep: Episode) {
         val url = ep.url
         if (url.isBlank() || WebFetch.needs(url)) return
+        latestEpUrl = url
         val now = System.currentTimeMillis()
         sources[url]?.let { cached ->
             if (now - cached.at <= TTL_MS) {
@@ -95,6 +110,7 @@ object PlayPrefetch {
 
         val task = FutureTask<EpisodeSource?> {
             try {
+                if (isStaleEpisode(url)) return@FutureTask null
                 val src = KkPhim.sourceFast(d, group, ep, waitForBackups = shouldWaitForBackups(url)) { late ->
                     var updatedSrc: EpisodeSource? = null
                     sources.computeIfPresent(url) { _, cur ->
@@ -102,12 +118,12 @@ object PlayPrefetch {
                         updatedSrc = attached
                         cur.copy(value = attached)
                     }
-                    updatedSrc?.let(::prefetchForSource)
+                    if (!isStaleEpisode(url)) updatedSrc?.let(::prefetchForSource)
                 }
                 val t = System.currentTimeMillis()
                 prune(sources, t, TTL_MS)
                 sources[url] = Entry(src, t)
-                prefetchForSource(src)
+                if (!isStaleEpisode(url)) prefetchForSource(src)
                 src
             } catch (_: Throwable) {
                 null
@@ -135,7 +151,7 @@ object PlayPrefetch {
         val host = Site.hostOf(src.epUrl)
         val stats = runCatching { AppProxy.statsHost(host) }.getOrDefault(host)
         val savedType = runCatching { Prefs.serverType(host) }.getOrNull()
-        val usual = servers.firstOrNull { it.type == savedType } ?: servers.firstOrNull()
+        val usual = servers.firstOrNull { it.type == savedType } ?: PlayStats.defaultServer(servers)
         val pick = runCatching { PlayStats.choose(stats, servers, usual) }.getOrDefault(usual)
 
         val candidates = ArrayList<Server>(4)
@@ -146,7 +162,10 @@ object PlayPrefetch {
         val pickFlavour = pick?.let(::flavourOf) ?: runCatching { Prefs.watchLangs.lastOrNull() }.getOrNull()
         val fourK = servers.filter { it.type != PAGE_SERVER && isFourK(it) }
         val matched4k = if (pickFlavour != null) fourK.filter { flavourOf(it) == pickFlavour } else emptyList()
-        (if (matched4k.isNotEmpty()) matched4k else fourK).take(2).forEach { candidates += it }
+        val ordered4k = (if (matched4k.isNotEmpty()) matched4k else fourK).let { list ->
+            if (PlayStats.isArm32Device()) list.sortedBy { if (PlayStats.isV2(it)) 0 else 1 } else list
+        }
+        ordered4k.take(2).forEach { candidates += it }
 
         val backups = servers.filter { it.type != PAGE_SERVER && KkPhim.isBackup(it.type) }
         pickBestFlavour(backups, pickFlavour)?.let { candidates += it }
@@ -183,7 +202,8 @@ object PlayPrefetch {
         val targets = candidateServers(src)
         if (targets.isEmpty()) return
         val now = System.currentTimeMillis()
-        for (server in targets) {
+        // AppPools.prefetch dùng LifoQueue: đẩy các server phụ trước, server chính (targets[0]) đẩy sau cùng để đứng đầu hàng đợi.
+        for (server in targets.asReversed()) {
             if (excludeType != null && server.type == excludeType) continue
             val key = videoKey(src.epUrl, server.type)
             val cached = videos[key]
@@ -199,11 +219,12 @@ object PlayPrefetch {
 
             val task = FutureTask<Video?> {
                 try {
+                    if (isStaleEpisode(src.epUrl)) return@FutureTask null
                     val v = Site.video(src, server)
                     val t = System.currentTimeMillis()
                     prune(videos, t, TTL_MS)
                     videos[key] = Entry(v, t)
-                    prefetchDownstream(v, src.epUrl)
+                    if (!isStaleEpisode(src.epUrl)) prefetchDownstream(v, src.epUrl)
                     v
                 } catch (_: Throwable) {
                     null
@@ -223,10 +244,12 @@ object PlayPrefetch {
     private fun prefetchDownstream(v: Video, epUrl: String) {
         if (v.url.isBlank() || v.file) return
         if (isHlsVideo(v)) {
-            runCatching { onHlsVideoPrefetched?.invoke(v, epUrl) }
+            onHlsVideoPrefetched?.let { hook ->
+                AppPools.prefetch.execute { runCatching { hook(v, epUrl) } }
+            }
             if (AppProxy.dohActive) {
                 Site.hostOf(v.url)?.let { host ->
-                    AppPools.net.execute { runCatching { Doh.resolveAll(host) } }
+                    AppPools.warm.execute { runCatching { Doh.resolveAll(host) } }
                 }
             }
         } else {
@@ -246,6 +269,7 @@ object PlayPrefetch {
 
         val task = FutureTask<PrefetchedEmbed?> {
             try {
+                if (isStaleEpisode(epUrl)) return@FutureTask null
                 fetchEmbedHtml(embedUrl, epUrl)
             } catch (_: Throwable) {
                 null
@@ -349,13 +373,27 @@ object PlayPrefetch {
         collect(SCRIPT_SRC_RE)
         if (hosts.size < MAX_EXTERNAL_HOSTS) collect(LINK_HREF_RE)
         if (embedUrl.contains("streamfree", ignoreCase = true)) {
-            hosts += STREAMFREE_CDN_1
-            hosts += STREAMFREE_CDN_1B
-            hosts += STREAMFREE_CDN_2
+            for (h in streamfreeCdnHosts(embedUrl)) hosts += h
         }
         for (h in hosts) {
-            AppPools.net.execute { runCatching { Doh.resolveAll(h) } }
+            AppPools.warm.execute { runCatching { Doh.resolveAll(h) } }
         }
+    }
+
+    private fun streamfreeCdnHosts(embedUrl: String): List<String> = when {
+        "/embed/v/" in embedUrl.lowercase() -> listOf(
+            STREAMFREE_CDN_2B,
+            STREAMFREE_CDN_2,
+            STREAMFREE_CDN_1,
+            STREAMFREE_CDN_1B,
+        )
+        else -> listOf(
+            STREAMFREE_TIKTOK_1,
+            STREAMFREE_TIKTOK_2,
+            STREAMFREE_CDN_1,
+            STREAMFREE_CDN_1B,
+            STREAMFREE_CDN_2,
+        )
     }
 
     /** Chèn `<link rel="preconnect" href="..." crossorigin>` ngay sau `<head...>` cho các script CDN ngoài & CDN streamfree. */
@@ -379,12 +417,10 @@ object PlayPrefetch {
             if (origin.lowercase() !in existing) origins += origin
         }
         if (embedUrl.contains("streamfree", ignoreCase = true)) {
-            val sf1 = "https://$STREAMFREE_CDN_1"
-            val sf1b = "https://$STREAMFREE_CDN_1B"
-            val sf2 = "https://$STREAMFREE_CDN_2"
-            if (sf1.lowercase() !in existing) origins += sf1
-            if (sf1b.lowercase() !in existing) origins += sf1b
-            if (sf2.lowercase() !in existing) origins += sf2
+            for (h in streamfreeCdnHosts(embedUrl)) {
+                val origin = "https://$h"
+                if (origin.lowercase() !in existing) origins += origin
+            }
         }
         if (origins.isEmpty()) return html
 
@@ -456,7 +492,7 @@ object PlayPrefetch {
     }
 
     /** Lấy HTML nhúng đã tải sẵn trong vòng 20 giây (hoặc chờ lượt prefetch đang chạy dở); quá hạn trả null. */
-    fun takeEmbedHtml(embedUrl: String, waitInFlightMs: Long = 2_500): PrefetchedEmbed? {
+    fun takeEmbedHtml(embedUrl: String, waitInFlightMs: Long = 1_200): PrefetchedEmbed? {
         if (embedUrl.isBlank()) return null
         val now = System.currentTimeMillis()
         embeds.remove(embedUrl)?.takeIf { now - it.at <= EMBED_TTL_MS }?.let { return it.value }
@@ -480,6 +516,7 @@ object PlayPrefetch {
     }
 
     fun clear() {
+        latestEpUrl = null
         sources.clear()
         videos.clear()
         embeds.clear()

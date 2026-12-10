@@ -223,6 +223,9 @@ class PlayerActivity : BaseActivity() {
         /** Bản hls.js đầy đủ (có luồng âm thanh tách rời) — chỉ trang dùng Video.hls (dexter.pw). */
         private const val HLS_FULL_JS = "/__chimto/hls-full.js"
 
+        private val HEAD_OPEN_RE = Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+        private val HTML_OPEN_RE = Regex("<html(\\s[^>]*)?>", RegexOption.IGNORE_CASE)
+
         private val DROP_HEADERS = setOf(
             "content-security-policy", "content-security-policy-report-only", "content-length",
             "content-encoding", "transfer-encoding", "set-cookie", "content-type",
@@ -620,17 +623,39 @@ class PlayerActivity : BaseActivity() {
         load(film, epUrl)
     }
 
+    private fun schedulePreAttach(epUrl: String, t: Int) {
+        val cleanEpPath = epUrl.substringBefore('?')
+        val directStream = cleanEpPath.endsWith(".m3u8", ignoreCase = true) || cleanEpPath.endsWith(".mp4", ignoreCase = true)
+        val needsWebLikely = NguonC.isSite(epUrl) || Dexter.isSite(epUrl) || (!ApiSite.isKnown(epUrl) && !directStream)
+        mainHandler.removeCallbacks(preAttachPlayerRun)
+        if (needsWebLikely && webView == null) {
+            if (PlayerWarmup.hasWarmWebView()) {
+                ensureWebView()
+            } else {
+                preAttachToken = t
+                preAttachWeb = true
+                mainHandler.postDelayed(preAttachPlayerRun, 16L)
+            }
+        } else if (!needsWebLikely && exo == null) {
+            preAttachToken = t
+            preAttachWeb = false
+            mainHandler.postDelayed(preAttachPlayerRun, 16L)
+        }
+    }
+
     private fun load(film: String, epUrl: String) {
         filmUrl = film
         val t = ++loadToken
+        PlayPrefetch.prioritize(epUrl)
         val cached = Site.cachedDetail(film)
         if (cached != null) {
             start(cached, epUrl)
         } else {
             showLoading("Đang tải thông tin phim…")
+            schedulePreAttach(epUrl, token)
             val canPreSrc = !(intent.getBooleanExtra("continue", false) && Prefs.finished(epUrl))
             val preSrc: Future<EpisodeSource?>? = if (canPreSrc) {
-                AppPools.net.submit(Callable {
+                playIo.submit(Callable {
                     runCatching {
                         PlayPrefetch.takeSource(epUrl)
                             ?: if (!WebFetch.needs(epUrl)) Site.source(epUrl) else null
@@ -801,7 +826,7 @@ class PlayerActivity : BaseActivity() {
         PlayPrefetch.takeEmbedHtml(url)?.let { hit ->
             val targetUrl = hit.finalUrl.ifEmpty { url }
             hit.setCookies.forEach { cookies.setCookie(targetUrl, it) }
-            val body = PlayPrefetch.injectPreconnects(injectAgent(hit.html, targetUrl), targetUrl).toByteArray(Charsets.UTF_8)
+            val body = injectAgent(PlayPrefetch.injectPreconnects(hit.html, targetUrl)).toByteArray(Charsets.UTF_8)
             trace("khung trình phát tải sẵn")
             return WebResourceResponse(hit.mime, "utf-8", hit.status, hit.reason, hit.headers, ByteArrayInputStream(body))
         }
@@ -825,7 +850,7 @@ class PlayerActivity : BaseActivity() {
             val bytes = (if (code >= 400) c.errorStream else c.inputStream)?.use { it.readBytes() } ?: ByteArray(0)
             val isHtml = mime.contains("html", ignoreCase = true)
             val body = if (isHtml) {
-                PlayPrefetch.injectPreconnects(injectAgent(bytes.toString(charset), finalUrl), finalUrl).toByteArray(Charsets.UTF_8)
+                injectAgent(PlayPrefetch.injectPreconnects(bytes.toString(charset), finalUrl)).toByteArray(Charsets.UTF_8)
             } else {
                 bytes
             }
@@ -854,23 +879,14 @@ class PlayerActivity : BaseActivity() {
         val mime = type.substringBefore(';').trim().ifEmpty { "text/html" }
         val isHtml = mime.contains("html")
         val charset = Http.charsetOf(type)
-        val body = if (isHtml) injectAgent(r.data.toString(charset), url).toByteArray(Charsets.UTF_8) else r.data
+        val body = if (isHtml) injectAgent(PlayPrefetch.injectPreconnects(r.data.toString(charset), url)).toByteArray(Charsets.UTF_8) else r.data
         val status = if (r.code in 100..299 || r.code in 400..599) r.code else 200
         return WebResourceResponse(mime, if (isHtml) "utf-8" else charset.name(), status, "OK", emptyMap(), ByteArrayInputStream(body))
     }
 
-    private fun injectAgent(html: String, url: String = ""): String {
-        val preconnect = if (url.contains("streamfree", ignoreCase = true)) {
-            "<link rel=\"preconnect\" href=\"https://p16-ad-sg.ibyteimg.com\" crossorigin>" +
-                "<link rel=\"preconnect\" href=\"https://p21-ad-sg.ibyteimg.com\" crossorigin>" +
-                "<link rel=\"preconnect\" href=\"https://photos.donghuavip16.com\" crossorigin>"
-        } else {
-            ""
-        }
-        val tag = "$preconnect<script>window.__chimtoStart=$startHint;\n$agentJs</script>"
-        val at = (Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html)
-            ?: Regex("<html(\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html))
-            ?.range?.last?.plus(1) ?: 0
+    private fun injectAgent(html: String): String {
+        val tag = "<script>window.__chimtoStart=$startHint;\n$agentJs</script>"
+        val at = (HEAD_OPEN_RE.find(html) ?: HTML_OPEN_RE.find(html))?.range?.last?.plus(1) ?: 0
         return html.substring(0, at) + tag + html.substring(at)
     }
 
@@ -910,6 +926,7 @@ class PlayerActivity : BaseActivity() {
         val t = ++token
         stopVideo()
         episodeUrl = ep.url
+        PlayPrefetch.prioritize(ep.url)
         source = null
         serverButtonsBuiltFor = null
         if (serverRow.childCount > 0) serverRow.removeAllViews()
@@ -932,19 +949,7 @@ class PlayerActivity : BaseActivity() {
         }
         showLoading("Đang mở ${ep.title}…")
         val g = group
-        val cleanEpPath = ep.url.substringBefore('?')
-        val directStream = cleanEpPath.endsWith(".m3u8", ignoreCase = true) || cleanEpPath.endsWith(".mp4", ignoreCase = true)
-        val needsWebLikely = NguonC.isSite(ep.url) || Dexter.isSite(ep.url) || (!ApiSite.isKnown(ep.url) && !directStream)
-        mainHandler.removeCallbacks(preAttachPlayerRun)
-        if (needsWebLikely && webView == null) {
-            preAttachToken = t
-            preAttachWeb = true
-            mainHandler.postDelayed(preAttachPlayerRun, 36L)
-        } else if (!needsWebLikely && exo == null) {
-            preAttachToken = t
-            preAttachWeb = false
-            mainHandler.postDelayed(preAttachPlayerRun, 36L)
-        }
+        schedulePreAttach(ep.url, t)
         // Trang tập + server dự phòng KKPhim / NguonC + link trình phát đầu tiên: giải quyết liền một mạch ở luồng nền
         // (khỏi vòng về mainHandler rồi gọi stopVideo() lần 2).
         playBackground({
@@ -986,7 +991,7 @@ class PlayerActivity : BaseActivity() {
             } else {
                 val host = Site.hostOf(src.epUrl)
                 val stats = AppProxy.statsHost(host)
-                val usual = servers.firstOrNull { it.type == Prefs.serverType(host) } ?: servers.firstOrNull()
+                val usual = servers.firstOrNull { it.type == Prefs.serverType(host) } ?: PlayStats.defaultServer(servers)
                 val pick = PlayStats.choose(stats, servers, usual)
                 val cachedPickVideo = if (pick != null && pick.type != PAGE_SERVER) {
                     PlayPrefetch.takeVideo(src.epUrl, pick.type)
@@ -1025,8 +1030,14 @@ class PlayerActivity : BaseActivity() {
                     if (init.blocked && Prefs.serverType(host) == PAGE_SERVER) {
                         notice.show("Trang $host chặn trình phát trong app — mở ${pick?.label} (▼ để đổi server).", 6000)
                     } else if (usual != null && pick != usual) {
-                        val why = PlayStats.score(stats, usual.type).label ?: "hay giật"
-                        notice.show("${usual.label} $why gần đây — mở ${pick?.label} (▼ để đổi server).", 6000)
+                        val sc = PlayStats.score(stats, usual.type)
+                        val v2Upgrade = PlayStats.isArm32Device() && PlayStats.v2Counterpart(init.servers, usual) == pick && sc.level < 2
+                        val why = if (v2Upgrade) {
+                            sc.startSec?.let { "mở chậm (~$it s) trên TV này" } ?: "mở chậm trên TV này"
+                        } else {
+                            (sc.label ?: "hay giật") + " gần đây"
+                        }
+                        notice.show("${usual.label} $why — mở ${pick?.label} (▼ để đổi server).", 6000)
                     }
                     server = pick
                     if (panel.visibility == View.VISIBLE) ensurePanelButtons()
@@ -1320,16 +1331,20 @@ class PlayerActivity : BaseActivity() {
         val host = AppProxy.statsHost(Site.hostOf(src.epUrl))
         for (s in servers) {
             val b = inflater.inflate(R.layout.item_button, serverRow, false) as TextView
-            b.text = serverText(host, s)
+            b.text = serverText(host, s, servers)
             b.tag = s.type
             b.setOnClickListener { switchServer(s) }
             serverRow.addView(b)
         }
     }
 
-    /** Tên server kèm điểm các lần xem trước, vd "VIP  ·  mượt, mở 4 s". */
-    private fun serverText(host: String?, s: Server) =
-        PlayStats.score(host, s.type).summary?.let { "${s.label}  ·  $it" } ?: s.label
+    /** Tên server kèm điểm các lần xem trước, vd "VIP  ·  mượt, mở 4 s" (ARM 32-bit: gắn «khuyên dùng» cho V2 khi chưa có điểm). */
+    private fun serverText(host: String?, s: Server, all: List<Server> = source?.servers.orEmpty()): String {
+        val summary = PlayStats.score(host, s.type).summary
+        if (summary != null) return "${s.label}  ·  $summary"
+        if (PlayStats.isArm32Device() && PlayStats.hasV1Sibling(all, s)) return "${s.label}  ·  khuyên dùng"
+        return s.label
+    }
 
     /** Người xem chọn server khác (nút trong menu ▼ hoặc bấm OK ở gợi ý): nhớ lựa chọn, xem tiếp từ chỗ đang xem. */
     private fun switchServer(s: Server) {
@@ -1354,6 +1369,22 @@ class PlayerActivity : BaseActivity() {
         suggestionUntil = now + 15_000
         val why = score.summary?.let { " ($it)" } ?: ""
         notice.show("${cur.label} đang giật nhiều.\nNhấn OK để chuyển sang ${alt.label}$why  •  Back: bỏ qua", 15_000)
+    }
+
+    /** Trên TV ARM 32-bit, server V1 (/embed/vt/) mở chậm (≥ 5 s) → gợi ý bấm OK chuyển sang bản V2 cùng độ phân giải. */
+    private fun suggestSlowV1ToV2(now: Long, startMs: Long) {
+        if (small || suggested || !PlayStats.isArm32Device() || startMs < 5_000L) return
+        val src = source?.takeIf { !it.pageOnly } ?: return
+        val cur = server?.takeIf(PlayStats::isV1) ?: return
+        val v2 = PlayStats.v2Counterpart(src.servers, cur) ?: return
+        val host = AppProxy.statsHost(Site.hostOf(src.epUrl))
+        val v2Score = PlayStats.score(host, v2.type)
+        if (v2Score.level >= 2) return
+        suggested = true
+        suggestion = v2
+        suggestionUntil = now + 15_000
+        val sec = (startMs / 1000).coerceAtLeast(5)
+        notice.show("${cur.label} mở chậm ($sec s trên TV này).\nNhấn OK để chuyển sang ${v2.label} (nhanh hơn)  •  Back: bỏ qua", 15_000)
     }
 
     private fun dismissSuggestion() {
@@ -1719,9 +1750,12 @@ class PlayerActivity : BaseActivity() {
         WatchLimit.tick(started && !s.paused && !s.waiting, now)
         checkLimit()
         // Bắt đầu khi video thật sự chạy (không phải lúc mới nạp xong mà còn dừng: trình phát như NguonC còn chạy
-        // quảng cáo rồi phát lại từ đầu, tua xem tiếp lúc đó sẽ mất)
-        if (!started && s.ready && !s.paused) {
+        // quảng cáo rồi phát lại từ đầu, tua xem tiếp lúc đó sẽ mất). Khi đã báo trước startHint (xem tiếp / bỏ intro),
+        // chờ video nhảy khỏi t=0 xong mới chốt started để tránh gửi lệnh seekTo thừa làm khựng giải mã.
+        val waitingInitialStart = startHint > 10 && s.t < 2.0 && s.waiting && (now - loadStartedAt) < 12_000L
+        if (!started && s.ready && !s.paused && !waitingInitialStart) {
             started = true
+            val startElapsed = (now - loadStartedAt).coerceAtLeast(0L)
             trace("video chạy t=${s.t.toInt()}, báo trước $startHint")
             hideLoading()
             schedulePostStartPrefetch(5_000L)
@@ -1729,6 +1763,7 @@ class PlayerActivity : BaseActivity() {
             mainHandler.postDelayed(postStartPanelWarmupRun, 1_200L)
             val forceExactResume = exactResumeOnce
             exactResumeOnce = false
+            var showedStartNotice = false
             if ((resumeAt > 30 && (s.d <= 0 || resumeAt < s.d - 30)) || (forceExactResume && resumeAt > 0)) {
                 introDone = true // xem tiếp đúng chỗ, không tua thêm qua nhạc mở đầu
                 // Trình phát đã bắt đầu đúng chỗ (app báo trước) thì khỏi tua lại
@@ -1739,10 +1774,24 @@ class PlayerActivity : BaseActivity() {
                     cmd("seekTo", resumeAt)
                 }
                 notice.show("Xem tiếp từ ${formatTime(resumeAt.toDouble())}")
+                showedStartNotice = true
             } else if (startHint > 0 && s.t >= startHint - 10) {
                 // Bắt đầu thẳng ở chỗ hết nhạc mở đầu (app báo trước)
                 introDone = true
                 notice.show("Đã bỏ qua nhạc mở đầu (tới ${formatTime(startHint.toDouble())}) — ◀ để xem lại.")
+                showedStartNotice = true
+            }
+            if (PlayStats.isArm32Device() && startElapsed >= 5_000L && server?.let(PlayStats::isV1) == true) {
+                if (showedStartNotice) {
+                    val curTok = token
+                    mainHandler.postDelayed({
+                        if (!isFinishing && !isDestroyed && curTok == token) {
+                            suggestSlowV1ToV2(System.currentTimeMillis(), startElapsed)
+                        }
+                    }, 3_200L)
+                } else {
+                    suggestSlowV1ToV2(now, startElapsed)
+                }
             }
             // Tốc độ / khung hình đã chọn: trang tập mới chưa biết
             if (rate != 1.0) cmd("rate", rate)
@@ -2104,9 +2153,10 @@ class PlayerActivity : BaseActivity() {
         }
         // Điểm server mới nhất + tình hình lần xem này
         val host = source?.let { AppProxy.statsHost(Site.hostOf(it.epUrl)) }
+        val allServers = source?.servers.orEmpty()
         for (i in 0 until serverRow.childCount) {
             val b = serverRow.getChildAt(i) as TextView
-            source?.servers?.firstOrNull { it.type == b.tag }?.let { b.text = serverText(host, it) }
+            allServers.firstOrNull { it.type == b.tag }?.let { b.text = serverText(host, it, allServers) }
         }
         serverLabel.text = session?.describe()?.let { "Server — lần xem này: $it" } ?: serverHint
         showIntroRow()

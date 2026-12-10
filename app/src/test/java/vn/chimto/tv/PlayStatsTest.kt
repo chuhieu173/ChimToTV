@@ -93,4 +93,29 @@ class PlayStatsTest {
         // Hay giật (chưa tới mức lỗi) mà không có server tốt hơn thì giữ như cũ
         assertEquals(v1, PlayStats.choose(listOf(v1, v2), v1, scores(v1 to bad)))
     }
+
+    @Test
+    fun arm32PrefersV2DefaultAndUpgradesSlowV1SameLangAndResolution() {
+        val tm4k1 = Server("Thuyết minh 4k V1", "vip4ktm")
+        val tm4k2 = Server("Thuyết minh 4k V2", "vip4ktm_v2")
+        val yanhh = listOf(v1, v2, k1, k2, tm, tm4k1, tm4k2)
+
+        // Mặc định khi chưa chọn server: ARM 32-bit chọn V2 tương ứng của server đầu tiên
+        assertEquals(v1, PlayStats.defaultServer(yanhh, preferV2 = false))
+        assertEquals(v2, PlayStats.defaultServer(yanhh, preferV2 = true))
+        assertEquals(tm4k2, PlayStats.v2Counterpart(yanhh, tm4k1))
+        assertNull(PlayStats.v2Counterpart(yanhh, tm4k2))
+        assertNull(PlayStats.v2Counterpart(yanhh, tm)) // không có Thuyết minh 1080 V2 → null (không nhảy sang Vietsub/4K)
+
+        // ARM 32-bit: V1 mở chậm (>= 5s) → tự chuyển sang V2 cùng ngôn ngữ và độ phân giải
+        val slowV1 = PlayStats.Score(0, 7, 0.0)
+        val fastV1 = PlayStats.Score(0, 3, 0.0)
+        assertEquals(tm4k2, PlayStats.choose(yanhh, tm4k1, preferV2 = true, score = scores(tm4k1 to slowV1)))
+        assertEquals(tm4k1, PlayStats.choose(yanhh, tm4k1, preferV2 = false, score = scores(tm4k1 to slowV1)))
+        // Nếu V1 đã mở nhanh (< 5s) hoặc V2 đang bị chấm kém → giữ nguyên V1
+        assertEquals(tm4k1, PlayStats.choose(yanhh, tm4k1, preferV2 = true, score = scores(tm4k1 to fastV1)))
+        assertEquals(tm4k1, PlayStats.choose(yanhh, tm4k1, preferV2 = true, score = scores(tm4k1 to slowV1, tm4k2 to bad)))
+        // Khi 4K V1 giật và 4K V2 hỏng: alternative trên ARM 32-bit gợi ý 1080 V2 trước 1080 V1
+        assertEquals(v2, PlayStats.alternative(all, k1, preferV2 = true, score = scores(k2 to bad))?.first)
+    }
 }
